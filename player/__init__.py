@@ -1,0 +1,1 @@
+"""Player position estimation: image adapter, motion, trajectory and field bridge."""

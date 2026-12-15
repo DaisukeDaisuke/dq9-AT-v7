@@ -1,0 +1,10 @@
+*
+!*/
+!*.py
+!*.md
+!requirements.txt
+!LICENSE
+!rom/gp2.js
+!rom/gp2_bridge.cjs
+!.gitignore
+rom/renderer/rom_assets.py

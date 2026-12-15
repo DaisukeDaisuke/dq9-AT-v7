@@ -1,0 +1,1 @@
+"""Monster image recognition, separate from player position estimation."""

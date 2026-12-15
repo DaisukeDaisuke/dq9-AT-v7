@@ -1,0 +1,1 @@
+"""Shared ROM decoding. No extracted assets are shipped."""
