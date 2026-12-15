@@ -37,14 +37,14 @@ def world(rect, markers, calibration):
     return out
 
 
-def cover(tracks, speed):
+def cover(tracks, speed, slack=0):
     """N - cardinality of maximum bipartite matching; each match saves one birth."""
     ordered = sorted(tracks, key=lambda t:t[0])
     links = [[] for _ in ordered]
     for j,(t,b) in enumerate(ordered):
         for i in range(j-1,-1,-1):
             u,a = ordered[i]
-            if u < t and separation(a,b) <= (t-u)*speed:
+            if u < t and separation(a,b) <= (t-u)*speed+slack:
                 links[j].append(i)
     matched = {}
 
@@ -75,4 +75,11 @@ def minima(samples, calibration):
             rect = row['xywh'][i] if 'xywh' in row else None
             domain = world(rect,row.get('xz'),calibration)
             by_species[box[0]].append((row['t'],domain))
-    return {s:cover(items,speed) for s,items in by_species.items()}
+    result={}
+    for s,items in by_species.items():
+        limit=calibration.get('by_species',{}).get(str(s),speed)
+        slack=calibration.get('travel_slack',0)
+        if limit<0 or slack<0:
+            raise ValueError('invalid movement envelope')
+        result[s]=cover(items,limit,slack)
+    return result

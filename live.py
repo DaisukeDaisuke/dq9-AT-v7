@@ -6,24 +6,22 @@ No observations beyond a field's configured end are used to infer that field.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from functools import reduce
 import json
-from operator import or_
 from pathlib import Path
 import time
 
-from burst import analyze
+from burst import analyze,make_sweep,decide
 from constraints import spread
 from observe import observe
 from resources import Game
 from rom.rom_assets import Assets
-from shrine_search import Shrine
 
 
 class Pipeline:
     def __init__(self,game,assets,spec,seed,start,pool):
         self.game,self.assets,self.spec=game,assets,spec
         self.seed,self.start,self.pool=seed,start,pool
+        self.pickup=make_sweep(game,spec,seed)
         self.count=0
         self.future=None
         self.log=[]
@@ -46,7 +44,7 @@ class Pipeline:
             before={k:spread(v,*field['gap']) for k,v in before.items()}
         after={}
         r=analyze(self.game,observations,log,field,self.seed,before,self.assets,
-                  self.spec.get('shared',[]),after)
+                  self.spec.get('shared',[]),after,self.pickup)
         r['output_s']=time.perf_counter()-self.epoch
         return previous+[r],after
 
@@ -73,13 +71,11 @@ class Pipeline:
         if self.count!=len(self.spec['fields']):
             raise ValueError('recording ended before configured cutoff')
         fields,entry=self.future.result()
-        report=dict(fields=fields,shared=self.spec.get('shared',[]))
+        report=dict(fields=fields,shared=self.spec.get('shared',[]),seed=self.seed)
         if not entry:
             report['status']='no support under these hypotheses'
         elif 'to_shrine' in self.spec:
-            support=spread(reduce(or_,entry.values(),0),*self.spec['to_shrine'])
-            model=Shrine(self.game,self.seed,support,self.spec.get('horizon',110),self.assets)
-            report['spawn']=model.search(self.spec['profiles'])
+            report['spawn']=decide(self.game,self.seed,self.spec,entry,self.assets)
         report['decision_s']=time.perf_counter()-self.epoch
         return report
 

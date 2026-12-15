@@ -67,6 +67,7 @@ class TestPairs(unittest.TestCase):
         self.assertEqual(cover([(1,a),(2,b)],7),2)
         self.assertEqual(cover([(1,None),(2,b)],7),1)
         self.assertEqual(cover([(1,a),(2,b)],8),1)
+        self.assertEqual(cover([(1,a),(2,b)],7,1),1)
 
     def test_clips(self):
         from route import combine
@@ -116,6 +117,21 @@ class TestROM(unittest.TestCase):
         self.assertEqual(infer(self.game,obs,1,150)['floor_end'],175)
         self.assertEqual(infer(self.game,obs,1,300)['floor_end'],300)
 
+    def test_synchronized_draws(self):
+        from controls import gate_profiles,select
+        from constraints import spread
+        parents=interval(393,396)
+        s=Shrine(self.game,1,spread(parents,1,3))
+        result=select(s,parents,[1,3],gate_profiles(110),[(3,28,18)])
+        self.assertTrue(result['common'])
+        self.assertEqual(result['recommended'],(3,28,18))
+        self.assertEqual(result['subset_clock_ms'],3169)
+        self.assertEqual(len(result['subset_witness']),6)
+        for record in result['subset_witness']:
+            for b,raw in record['draws']:
+                self.assertGreaterEqual(raw,30721)
+                self.assertEqual(int(s.raw[b]),raw)
+
     def test_zone(self):
         self.assertEqual(self.game.load('D04M02'),1)
         p = Pairs(self.game,'D04M02',tape(1,1000))
@@ -145,6 +161,19 @@ class TestROM(unittest.TestCase):
                 if all(a+d in target for d in range(3) for target in targets):
                     expected.add(a)
         self.assertSetEqual(set(members(parents))-set(report['unresolved']),expected)
+
+    def test_compiled(self):
+        rng=random.Random(192)
+        s=Shrine(self.game,1,interval(2,100))
+        for _ in range(100):
+            cmd=tuple(rng.randrange(1,22) for _ in range(rng.choice((3,6))))
+            p=dict(ms=rng.choice([[33],[34],[33,34],[33,33,34],[50,33,33]]),
+                   ticks=rng.choice([1,2,3,[1,3,2]]),input_delay=rng.randrange(5),
+                   clock=rng.randrange(40))
+            a,b={},{}
+            x=s.evaluate(cmd,**p,timing=a)
+            y=s.evaluate(cmd,**p,timing=b,trace=True)
+            self.assertEqual((x[:2],a),(y[:2],b))
 
     def test_multiple_entries(self):
         s = Shrine(self.game,0x32741,interval(1,100))

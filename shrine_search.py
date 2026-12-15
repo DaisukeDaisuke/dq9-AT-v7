@@ -50,6 +50,81 @@ class Shrine:
         f, options = self.geo.options((x, self.y, z), yaw)
         return int(f), tuple(point is not None for j, point in options)
 
+    @lru_cache(256)
+    def motion_trace(self, script, ticks, input_delay):
+        state=self.initial
+        keys=[None]*min(input_delay,self.horizon)
+        for j in range(0,len(script),3):
+            for length,key in zip(script[j:j+3],(None,self.up,self.down)):
+                keys.extend([key]*min(length,self.horizon-len(keys)))
+        gates=[]
+        for i in range(self.horizon):
+            state=self.move(state,keys[i] if i<len(keys) else None,ticks[i%len(ticks)])
+            gates.append(self.choices(state))
+        return tuple(gates)
+
+    @lru_cache(32)
+    def times(self,ms,clock):
+        result=[]
+        for i in range(self.horizon):
+            clock+=ms[i%len(ms)]
+            result.append(clock)
+        return tuple(result)
+
+    @lru_cache(4096)
+    def program(self,gates,times):
+        # Fold known deterministic failures, including group-wait rolls.
+        # A mixed fallback is a cut: its modulus depends on that path's Y.
+        offset=0
+        program=[]
+        for (fallback,passed),t in zip(gates,times):
+            if t<1000 or not passed:
+                continue
+            if not any(passed):
+                offset+=fallback
+                continue
+            if all(passed):
+                if t<self.delay:
+                    offset+=fallback+1
+                    continue
+                program.append((offset+fallback,(),t))
+                break
+            if not fallback:
+                raise ValueError('non-deterministic direct choice')
+            program.append((offset+1,passed,t if t>=self.delay else 0))
+            offset=0
+        return tuple(program)
+
+    @lru_cache(4096)
+    def resolve(self,program):
+        current={0:self.entries}
+        end={}
+        for advance,options,clock in program:
+            nxt={}
+            for used,bits in current.items():
+                d=used+advance
+                hit=bits
+                if options:
+                    hit=0
+                    for i,ok in enumerate(options):
+                        if ok:
+                            hit |= bits & (self.residue(len(options),i)>>d)
+                    miss=bits^hit
+                    if miss:
+                        nxt[d]=nxt.get(d,0)|miss
+                if not hit:
+                    continue
+                if not clock:
+                    nxt[d+1]=nxt.get(d+1,0)|hit
+                else:
+                    matched=hit & (self.metal>>(d+2))
+                    if matched:
+                        end[clock]=end.get(clock,0)|matched
+            if not nxt:
+                break
+            current=nxt
+        return tuple(end.items())
+
     def evaluate(self, script, ms=(33,), ticks=2, clock=0, trace=False,
                  input_delay=0, timing=None):
         """Keyed by extra consumption, values are bitsets of D04M02 entry AT."""
@@ -60,6 +135,16 @@ class Shrine:
             raise ValueError("invalid time profile")
         if len(script)%3 or any(type(x) is not int or x<0 for x in script):
             raise ValueError("need a sequence of wait/up/down triples")
+        if not trace:
+            gates=self.motion_trace(tuple(script),tuple(ticks),input_delay)
+            events=self.resolve(self.program(gates,self.times(tuple(ms),clock)))
+            hit=worst=0
+            for t,bits in events:
+                hit |= bits
+                worst=max(worst,t)
+                if timing is not None:
+                    timing[t]=timing.get(t,0)|bits
+            return hit,worst,[]
         keys=[None]*input_delay
         for j in range(0,len(script),3):
             wait,up,down=script[j:j+3]

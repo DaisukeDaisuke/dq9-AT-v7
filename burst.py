@@ -273,7 +273,7 @@ def signature(profile, shared):
     return tuple(params[k] for k in shared)
 
 
-def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), carry=None):
+def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), carry=None, pickup=None):
     e=obs['episodes'][spec['episode']]
     if spec['cut']>obs['last'] or min(spec['starts'])<obs.get('start',0):
         raise ValueError('cut outside captured segment')
@@ -301,32 +301,82 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
         raise ValueError('bad post-generation draw schedule')
     if any(str(int(k))!=k for k in schedule):
         raise ValueError('extra keys must be decimal strings')
+    if pickup:
+        from pickup import effective
+        if spec['cut']!=spec['end'] or spec['later'].get('no_new')!=[0,0]:
+            raise ValueError('pickup clock needs explicit calls through field end')
+        if entries is not None and 'gap_calls' not in spec:
+            raise ValueError('list inter-field effective-ms calls explicitly, even []')
+        window &= ~((1<<pickup.minimum)-1)
     trail=Trail(e,log,spec,assets)
     summary={}
     split={}
-    n=ok=0
+    n=ok=runs=0
     traces=[]
+    phases={}
+    if entries is not None:
+        for key,bits in entries.items():
+            if pickup:
+                label,phase=key
+                phase,cross=pickup.advance(phase,tuple(spec['gap_calls']))
+                bits <<= 2*len(cross)
+            else:
+                label,phase=key,None
+            if bits & ~window:
+                raise ValueError('next field window excludes an incoming history')
+            group=phases.setdefault(label,{})
+            group[phase]=group.get(phase,0)|bits
     for profile,updates in trail.paths():
         n+=1
         calibration=signature(profile,shared)
-        a.entries=window if entries is None else entries.get(calibration,0)
-        if not a.entries:
-            continue
+        if entries is None:
+            incoming={pickup.start if pickup else None:window}
+        else:
+            incoming=phases.get(calibration,{})
         if any(int(k)>len(updates) for k in schedule):
             raise ValueError('extra event after cutoff for some clock')
-        result=model.solve(updates,profile[-1],schedule)
-        ok+=bool(result)
-        for (_,actors,y),bits in result.items():
-            live=tuple(m.birth for m in actors) if moving else actors
-            key=(y,tuple((a.geo.nodes[m.node]['id'],m.group,m.draw) for m in live))
-            summary[key]=summary.get(key,0)|bits
-            bucket=split.setdefault(calibration,{})
-            bucket[key]=bucket.get(key,0)|bits
-            if spec.get('trace'):
-                traces.append(dict(profile=profile,Y=y,births=key[1],
-                                   ms=[m.ms for m in live],Z_hex=hex(bits)))
+        survived=False
+        batch={}
+        for phase,bits in incoming.items():
+            if not bits:
+                continue
+            if pickup:
+                leave,draws=pickup.advance(phase,effective(updates,spec))
+                label=(calibration,leave)
+            else:
+                label,draws=calibration,()
+            # Equal consumption schedules can share physics even when the
+            # residual scan phase differs. Split again before the next map.
+            batch.setdefault(draws,[]).append((label,bits,phase))
+        for draws,parents in batch.items():
+            a.entries=reduce(or_,(bits for _,bits,_ in parents),0)
+            local=schedule.copy()
+            for index,_ in draws:
+                local[str(index)]=local.get(str(index),0)+2
+            runs+=1
+            result=model.solve(updates,profile[-1],local)
+            survived |= bool(result)
+            for (_,actors,y),bits in result.items():
+                live=tuple(m.birth for m in actors) if moving else actors
+                key=(y,tuple((a.geo.nodes[m.node]['id'],m.group,m.draw) for m in live))
+                summary[key]=summary.get(key,0)|bits
+                for label,original,phase in parents:
+                    valid=bits & original
+                    if not valid:
+                        continue
+                    bucket=split.setdefault(label,{})
+                    bucket[key]=bucket.get(key,0)|valid
+                    if spec.get('trace'):
+                        traces.append(dict(profile=profile,Y=y,births=key[1],
+                                           ms=[m.ms for m in live],Z_hex=hex(valid),
+                                           at_start=phase,scan_draws=draws,partition=label))
+        ok+=survived
     out=dict(map=e['map'],cut=spec['cut'],samples=len(trail.observed),
-             hypotheses=n+trail.rejected,marker_rejected=trail.rejected,supported=ok,classes=len(summary))
+             hypotheses=n+trail.rejected,marker_rejected=trail.rejected,
+             supported=ok,classes=len(summary),solves=runs)
+    if pickup:
+        out['pickup']=dict(spring=pickup.spring,first_end=pickup.end,
+                           sites_due=len(pickup.free),past_minimum=pickup.minimum)
     entries=reduce(or_,summary.values(),0)
     at=reduce(or_,(bits<<y for (y,_),bits in summary.items()),0)
     out.update(Z_count=entries.bit_count(),A_count=at.bit_count(),
@@ -347,7 +397,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
                 by_key[label]=tail
         if carry is not None:
             carry.update(by_key)
-        if shared:
+        if pickup or shared:
             out['partitions']=[dict(key=k,n=v.bit_count()) for k,v in by_key.items()]
         r=reduce(or_,by_key.values(),0)
         out.update(end=end,end_count=r.bit_count(),end_A=list(members(r)))
@@ -356,11 +406,26 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
     return out
 
 
+def make_sweep(game,spec,seed):
+    if 'pickup' in spec:
+        from pickup import Sweep
+        return Sweep(game.path,seed,spec['pickup'],spec['fields'][0]['entry'][1])
+
+
+def decide(game,seed,spec,entry,assets):
+    from shrine_search import Shrine
+    parents=reduce(or_,entry.values(),0)
+    gap=spec['to_shrine']
+    model=Shrine(game,seed,spread(parents,*gap),spec.get('horizon',110),assets)
+    from controls import evaluate_mode
+    return evaluate_mode(model,parents,gap,spec)
+
+
 def connect(game, obs, log, spec, seed):
     if 'fields' not in spec:
         return analyze(game,obs,log,spec,seed)
-    from shrine_search import Shrine
     assets = Assets(game.path)
+    pickup=make_sweep(game,spec,seed)
     entry = None
     fields = []
     shared=spec.get('shared',[])
@@ -372,7 +437,7 @@ def connect(game, obs, log, spec, seed):
         if entry is not None:
             entry = {k:spread(v,*field['gap']) for k,v in entry.items()}
         after={}
-        result=analyze(game,obs,log,field,seed,entry,assets,shared,after)
+        result=analyze(game,obs,log,field,seed,entry,assets,shared,after,pickup)
         fields.append(result)
         if 'end_A' not in result:
             raise ValueError('give a later block even for known zero-consumption tail')
@@ -381,10 +446,9 @@ def connect(game, obs, log, spec, seed):
             return dict(fields=fields,status='no support under these hypotheses')
     if not fields:
         raise ValueError('empty field list')
-    response = dict(fields=fields,shared=shared)
+    response = dict(fields=fields,shared=shared,seed=seed)
     if 'to_shrine' in spec:
-        support=spread(reduce(or_,entry.values(),0),*spec['to_shrine'])
-        response['spawn']=Shrine(game,seed,support,spec.get('horizon',110),assets).search(spec['profiles'])
+        response['spawn']=decide(game,seed,spec,entry,assets)
     return response
 
 

@@ -44,6 +44,72 @@ def pulses():
                         yield wait,up,0,pause,more,down
 
 
+def gate_profiles(horizon,delays=(0,1),choices=(33,34),begin=1000,birth=3000):
+    """Exact reduction for a fixed tick count and no other clock consumers.
+
+    Until birth only the first crossing of each clock threshold matters.
+    Among paths with a common pair of crossings retain the one maximizing
+    elapsed time on the second crossing. Then use only the largest step:
+    this maximizes every possible later birth time in the same class.
+    """
+    if (horizon<1 or not delays or min(delays)<0 or not choices or min(choices)<1
+            or not 0<begin<birth):
+        raise ValueError('invalid clock bounds')
+    active={(0,None):()}
+    done={}
+    for i in range(1,horizon+1):
+        nxt={}
+        for (t,first),prefix in active.items():
+            for step in choices:
+                after=t+step
+                a=first if first is not None else (i if after>=begin else None)
+                if after>=birth:
+                    if (a,i) not in done or done[a,i][0]<after:
+                        done[a,i]=after,prefix+(step,)+(max(choices),)*(horizon-i)
+                else:
+                    nxt[after,a]=prefix+(step,)
+        active=nxt
+        if not active:
+            break
+    # Any path that stays under the second gate proves no input can
+    # guarantee a first birth by this horizon. Keep one such witness.
+    if active:
+        done[None,None]=0,next(iter(active.values()))
+    return [dict(ms=ms,input_delay=d) for _,ms in done.values() for d in delays]
+
+
+def evaluate_mode(model,parents,gap,spec):
+    delays=spec.get('all_33_34')
+    if delays is not None:
+        if 'profiles' in spec:
+            raise ValueError('use all_33_34 or profiles, not both')
+        profiles=gate_profiles(model.horizon,delays,birth=model.delay)
+    else:
+        profiles=spec['profiles']
+    result=(select(model,parents,gap,profiles,pulses()) if spec.get('policy')
+            else model.search(profiles))
+    if delays is not None:
+        result['all_33_34']=delays
+    return result
+
+
+def witness(model,command,entries,profiles):
+    # Independent event-by-event check on the selected subset. Correlated
+    # fallbacks can synchronize several different entries on the same B.
+    by_entry={v:set() for v in members(entries)}
+    for i,profile in enumerate(profiles):
+        ok,_,events=model.evaluate(command,trace=True,**profile)
+        if entries & ~ok:
+            raise AssertionError('optimized result disagrees with explicit events')
+        for e in events:
+            if e['entry'] in by_entry:
+                by_entry[e['entry']].add((e['B'],e['raw'],e['update'],e['clock']))
+    return [dict(entry=a,draws=sorted(set((b,raw) for b,raw,u,t in outcomes)),
+                 first_update=sorted({u for b,raw,u,t in outcomes}),
+                 worst_ms=max(t for b,raw,u,t in outcomes))
+            for a,outcomes in by_entry.items()]
+
+
 def select(model, parents, gap, profiles, actions):
     if not profiles or not parents:
         raise ValueError('need both timing profiles and parent hypotheses')
@@ -100,6 +166,9 @@ def select(model, parents, gap, profiles, actions):
         report.update(common=success==parents,best_support=success.bit_count(),
                       best_subset=list(members(success)),subset_input=score[-1],
                       subset_clock_ms=score[1])
+        reachable=spread(success,*gap)
+        if isinstance(model,Shrine) and reachable.bit_count()<=128:
+            report['subset_witness']=witness(model,score[-1],reachable,profiles)
         if success==parents:
             report['recommended']=score[-1]
     return report
@@ -116,20 +185,40 @@ def main():
     cli.add_argument('inference',type=Path)
     cli.add_argument('--seed',required=True,type=lambda x:int(x,0))
     cli.add_argument('--gap',type=int,nargs=2,required=True)
-    cli.add_argument('--profiles',type=json.loads,required=True)
+    clocks=cli.add_mutually_exclusive_group(required=True)
+    clocks.add_argument('--profiles',type=json.loads)
+    clocks.add_argument('--all-33-34',type=int,nargs='+',metavar='INPUT_DELAY')
     cli.add_argument('--horizon',type=int,default=110)
     cli.add_argument('--short',action='store_true')
+    cli.add_argument('--alternate',type=Path,action='append',default=[])
     args=cli.parse_args()
     start=time.perf_counter()
-    o=json.loads(args.inference.read_text(encoding='utf8'))
-    if 'status' in o:
-        raise ValueError('no support at final field')
-    tail=o['fields'][-1]['end_A'] if 'fields' in o else o['end']
+    tail=set()
+    marker=None
+    for file in [args.inference]+args.alternate:
+        o=json.loads(file.read_text(encoding='utf8'))
+        if 'status' in o or o.get('seed',args.seed)!=args.seed:
+            raise ValueError('inconsistent observation history or seed')
+        if 'fields' in o:
+            final=o['fields'][-1]
+            label=final['map'],final['end']
+            if marker is not None and marker!=label:
+                raise ValueError('cannot combine different observation endpoints')
+            marker=label
+            tail.update(final['end_A'])
+        elif args.alternate:
+            raise ValueError('alternate needs burst or live endpoints')
+        else:
+            tail.update(o['end'])
     if not tail:
         raise ValueError('empty parent set')
     parents=reduce(or_,(1<<n for n in tail),0)
     model=Shrine(Game(args.rom),args.seed,spread(parents,*args.gap),args.horizon)
-    report=select(model,parents,args.gap,args.profiles,scripts() if args.short else pulses())
+    profiles=(args.profiles if args.profiles is not None else
+              gate_profiles(model.horizon,args.all_33_34,birth=model.delay))
+    report=select(model,parents,args.gap,profiles,scripts() if args.short else pulses())
+    if args.all_33_34 is not None:
+        report['all_33_34']=args.all_33_34
     report.update(wall_s=time.perf_counter()-start)
     print(json.dumps(report))
 
