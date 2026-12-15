@@ -91,27 +91,41 @@ class Maps:
         return dict(key=key, score=round(score,4), xz=boxes)
 
 
-def compatible(a, b):
+def compatible(a, b, dt):
     return (a['species']==b['species'] and
-            math.dist(a['foot'], b['foot']) < 26)
+            math.dist(a['foot'], b['foot']) < min(56, 6+220*dt))
 
 
-def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None):
+def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None, titles=False):
     # Require two consistent map samples and two detections. This is a
     # proposal filter, not proof of a real spawn, track or fresh map entry.
     begin = time.perf_counter()
-    maps = Maps(Assets(game.path), keys)
-    with np.load(bank, allow_pickle=False) as data:
-        matcher = RomMatcher(data, threshold)
+    assets = Assets(game.path)
+    maps = Maps(assets, [] if titles else keys)
+    if titles:
+        from vision.titles import load_font, Titles
+        names = Titles(load_font(game.path), assets.names)
+        permitted = set(keys)
     allowed = {k: {sp for g in game.groups(k) for sp,w in g['entries'] if w}
                for k in keys}
+    with np.load(bank, allow_pickle=False) as data:
+        wanted = set().union(*allowed.values())
+        selected = [i for i,k in enumerate(data['views']) if int(k.split('_')[0]) in wanted]
+        if not selected:
+            raise ValueError('bank has no templates for these fields')
+        matcher = RomMatcher({k:data[k][selected] for k in ('views','bounds','bgra')},threshold)
     for key, species in allowed.items():
         if not species.issubset(set(matcher.species)):
             raise ValueError(f'rebuild bank including all species for {key}')
     episodes, prev, active, sample = [], None, None, 0
     for t, top, bottom in frames(path, start, seconds, hz):
         sample += 1
-        m = maps.identify(top)
+        if titles:
+            title = names.read(top)
+            choices = permitted.intersection(title['keys']) if title else set()
+            m = dict(key=next(iter(choices)), score=title['score'], xz=[]) if len(choices)==1 else None
+        else:
+            m = maps.identify(top)
         key = m and m['key']
         detected = [] if not key else matcher.locate(bottom, allowed[key])
         hits = [h for h in detected if h['species'] is not None]
@@ -123,14 +137,15 @@ def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None):
             active['last'] = t
             candidates = list(prev[2])
             for h in hits:
-                possible = [b for b in candidates if compatible(h,b)]
+                possible = [b for b in candidates if compatible(h,b,t-prev[1])]
                 if possible:
                     other = min(possible,key=lambda b:math.dist(h['foot'],b['foot']))
                     candidates.remove(other)
                     accepted.append(h)
             if accepted:
                 active['samples'].append(dict(t=round(t,6), boxes=[[h['species']] for h in accepted],
-                                              xywh=[h['xywh'] for h in accepted], xz=m['xz']))
+                                              xywh=[h['xywh'] for h in accepted], xz=m['xz'],
+                                              scores=[h['score'] for h in accepted]))
         if log:
             log.write(json.dumps(dict(t=t, map=m, hits=detected),
                                  default=lambda n:n.item())+'\n')

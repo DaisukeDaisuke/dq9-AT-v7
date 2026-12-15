@@ -185,3 +185,21 @@ class Game:
 
     def load(self, key):
         return containers(self.treasure, key)
+
+
+def initial_scan_pairs(path):
+    """Number of ordinary two-draw sites IF a fresh, empty sweep completed."""
+    data = Path(path).read_bytes()
+    entries = dict(narc(data[slice(*nitro(data)['data/scenario/flditem.pac'])]))
+    sites = set()
+    for name, blob in entries.items():
+        if not name.startswith('F') or not name.endswith('flditem.bin'):
+            continue
+        for op, v in script(blob):
+            if op == 102 and v[0]<98:
+                if v[2]!=1:
+                    raise ValueError('unsupported site activation')
+                sites.add(v[0])
+    if len(sites)!=87:
+        raise ValueError('unexpected ordinary site table')
+    return len(sites)

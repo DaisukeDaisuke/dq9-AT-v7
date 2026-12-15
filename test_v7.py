@@ -7,7 +7,7 @@ import random
 import unittest
 
 from constraints import demands, interval, members, Pairs, reduce_field, slide, spread, tape
-from resources import Game
+from resources import Game, initial_scan_pairs
 from shrine_search import Shrine
 
 
@@ -60,6 +60,22 @@ class TestPairs(unittest.TestCase):
             found = {(a-y,a-t,a) for (y,t),bits in got.items() for a in members(bits)}
             self.assertSetEqual(expected,found)
 
+    def test_cover(self):
+        from tracks import cover
+        a,b = [[(0,1),(0,1)]],[[(9,10),(0,1)]]
+        self.assertEqual(cover([(1,a),(1,b),(3,b)],7),2)
+        self.assertEqual(cover([(1,a),(2,b)],7),2)
+        self.assertEqual(cover([(1,None),(2,b)],7),1)
+        self.assertEqual(cover([(1,a),(2,b)],8),1)
+
+    def test_clips(self):
+        from route import combine
+        obs=dict(start=0,last=5,episodes=[dict(map='F01',first=1,last=4,samples=[])])
+        self.assertEqual(len(combine([(0,False,obs),(10,False,obs)])['episodes']),1)
+        self.assertEqual(len(combine([(0,False,obs),(10,True,obs)])['episodes']),2)
+        with self.assertRaises(ValueError):
+            combine([(0,False,obs),(4,False,obs)])
+
     def test_tape(self):
         self.assertEqual(int(tape(1,1)[1]),16838)
 
@@ -69,6 +85,13 @@ class TestROM(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.game = Game(os.environ['ROM'])
+
+    def test_initial(self):
+        from dq9 import infer
+        self.assertEqual(initial_scan_pairs(self.game.path),87)
+        obs=dict(fresh_scan_before=True,episodes=[dict(map='M01',samples=[])])
+        self.assertEqual(infer(self.game,obs,1,150)['floor_end'],175)
+        self.assertEqual(infer(self.game,obs,1,300)['floor_end'],300)
 
     def test_zone(self):
         self.assertEqual(self.game.load('D04M02'),1)

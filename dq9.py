@@ -8,7 +8,7 @@ from functools import reduce
 from operator import or_
 
 from constraints import Pairs, interval, members, reduce_field, slide, spread, tape
-from resources import Game
+from resources import Game, initial_scan_pairs
 from shrine_search import Shrine
 
 
@@ -21,6 +21,18 @@ def infer(game, observations, seed, lower=0, stop=100000, plan=None):
     report = dict(seed=seed, kind=observations.get('kind','unverified'),
                   assumptions='same seed; fresh fields; distinct positive boxes',
                   floor_start=lower, steps=[])
+    if observations.get('fresh_scan_before'):
+        # The input lower may already include some or all of these draws.
+        # Take a maximum, never add them twice. The spring draw occurred
+        # before the initial sweep, but not at a hardcoded index.
+        spring = observations.get('spring')
+        if spring is not None and spring not in range(8):
+            raise ValueError('bad spring group')
+        earliest = 1 if spring is None else next(
+            (i for i in range(1,len(raw)) if int(raw[i])%8==spring),len(raw))
+        count = initial_scan_pairs(game.path)
+        lower = max(lower,earliest+2*count)
+        report['initial'] = dict(spring_min=earliest,sites=count,lower=lower)
     if plan:
         if len(plan['fields']) != len(observations['episodes']):
             raise ValueError('one gap record required per field')
@@ -30,6 +42,13 @@ def infer(game, observations, seed, lower=0, stop=100000, plan=None):
         key = e['map']
         frames = [s['boxes'] for s in e['samples']]
         errors = e.get('errors', 0)
+        minimum = None
+        if 'calibration' in e:
+            if errors:
+                raise ValueError('geometric mode requires reviewed boxes')
+            from tracks import minima
+            minimum = minima(e['samples'], e['calibration'])
+            frames.append([[sp] for sp,count in minimum.items() for _ in range(count)])
         if e.get('load', False):
             if e.get('resume', False):
                 raise ValueError('do not assume a load on battle return')
@@ -41,6 +60,8 @@ def infer(game, observations, seed, lower=0, stop=100000, plan=None):
         pairs = Pairs(game, key, raw) if any(frames) else None
         step = reduce_field(pairs, frames, lower+load, errors)
         step.update(map=key, load=load, errors=errors, samples=len(frames))
+        if minimum is not None:
+            step['track_min'] = minimum
         lower = step['lower']
         if plan:
             limits = plan['fields'][i]
@@ -93,7 +114,8 @@ def run():
             q.add_argument('--start', type=float, default=0)
             q.add_argument('--seconds', type=float, required=True)
             q.add_argument('--hz', type=float, default=6)
-            q.add_argument('--threshold', type=float, default=.70)
+            q.add_argument('--threshold', type=float, default=.65)
+            q.add_argument('--titles', action='store_true')
             q.add_argument('--save', type=Path, required=True)
             q.add_argument('--log', type=Path)
     args = p.parse_args()
@@ -111,7 +133,7 @@ def run():
             from observe import observe
             with args.log.open('x',encoding='utf-8') if args.log else nullcontext() as log:
                 obs = observe(game,args.source,args.bank,args.maps,args.start,
-                              args.seconds,args.hz,args.threshold,log)
+                              args.seconds,args.hz,args.threshold,log,args.titles)
             with args.save.open('x',encoding='utf-8') as fp:
                 fp.write(encode(obs))
         else:
