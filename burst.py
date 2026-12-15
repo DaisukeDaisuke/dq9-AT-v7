@@ -1,0 +1,375 @@
+"""Early empty-field inverse placement query driven by video marker samples.
+
+Use moving=True for a finite moving-field model, otherwise end the model
+before independent actor movement is needed. A hypothesis is a whole
+trajectory, never a new marker shift per encounter.
+"""
+from dataclasses import dataclass
+from functools import lru_cache, reduce
+from itertools import product
+from operator import or_
+from pathlib import Path
+import argparse
+import json
+import math
+import time
+
+import numpy as np
+
+from constraints import interval, members, tape, mask, spread, demands, Pairs, slide
+from geometry import Geometry
+from player.movement import TAU
+from resources import Game, Q, eligible_groups, scaled_range
+from rom.rom_assets import Assets
+from tracks import world
+
+
+@dataclass(frozen=True)
+class Birth:
+    node: int
+    point: tuple
+    group: int
+    draw: int
+    ms: int
+
+
+class Opening:
+    def __init__(self, game, key, seed, lo, hi, max_updates=130, assets=None):
+        self.geo = Geometry(game.graph(key), assets or Assets(game.path))
+        self.groups = game.groups(key)
+        self.entries = interval(lo,hi)
+        self.raw = tape(seed,hi+max_updates*3)
+        self.max_updates = max_updates
+
+    @lru_cache(None)
+    def range_bits(self, n, i, j):
+        lo,hi = scaled_range(n,i,j)
+        return mask((self.raw>=lo) & (self.raw<hi))
+
+    @lru_cache(None)
+    def modulo(self, n, i):
+        return mask(self.raw % n == i)
+
+    @lru_cache(None)
+    def species(self, group, species):
+        g, = (g for g in self.groups if g['id']==group)
+        total = sum(w for s,w in g['entries'])
+        out = before = 0
+        for s,w in g['entries']:
+            if s==species and w:
+                out |= self.range_bits(total,before,before+w)
+            before += w
+        return out
+
+    def successors(self, p, yaw, tod, elapsed, wait, actors, y, support):
+        """Yield dag edges; group and species draws stay on the same Z bits."""
+        if wait < 1000 or len(actors)>=12 or sum(
+                abs(x-p[0])<=15*Q and abs(z-p[2])<=15*Q and -Q//2<=h-p[1]<=3*Q//2
+                for _,(x,h,z) in ((a.node,a.point) for a in actors))>=3:
+            yield (wait,actors,y),support
+            return
+        f,choices = self.geo.options(p,yaw,{a.node for a in actors})
+        if not choices:
+            yield (wait,actors,y),support
+            return
+        d = y+int(f)
+        for i,(node,q) in enumerate(choices):
+            alive = support & (self.modulo(len(choices),i)>>d) if f else support
+            if not alive:
+                continue
+            if q is None or any(all(abs(a-b)<=radius*Q for a,b,radius in zip(
+                    q,actor.point,(3,5,3))) for actor in actors):
+                yield (wait,actors,d),alive
+                continue
+            groups = eligible_groups(self.groups,self.geo.nodes[node]['attr'],tod)
+            if not groups:
+                yield (wait,actors,d),alive
+            for j,g in enumerate(groups):
+                chosen = alive & (self.range_bits(len(groups),j,j+1)>>(d+1))
+                if not chosen:
+                    continue
+                if wait < 1000*g['delay']:
+                    yield (wait,actors,d+1),chosen
+                else:
+                    a = Birth(node,q,g['id'],d+2,elapsed)
+                    yield (0,actors+(a,),d+2),chosen
+
+    def explain(self, actors, support, boxes):
+        # Each physical slot is used at most once per frame. Reappearance
+        # reads the original draw again; never translate it to a new B.
+        if not boxes:
+            return support
+        if len(boxes)>len(actors):
+            return 0
+        (species,region),*rest = boxes
+        out = 0
+        for i,a in enumerate(actors):
+            if region and not any(all(lo<=x/Q<=hi for x,(lo,hi) in zip(
+                    a.point[::2],pair)) for pair in region):
+                continue
+            guard = reduce(or_,(self.species(a.group,s) for s in species),0)
+            ok = support & (guard>>a.draw)
+            if ok:
+                out |= self.explain(actors[:i]+actors[i+1:],ok,rest)
+        return out
+
+    def solve(self, updates, tod, extra=None):
+        if len(updates)>self.max_updates:
+            raise ValueError('too many updates for this opening')
+        frontier = {(0,(),0): self.entries}
+        elapsed=0
+        for index,(dt,p,yaw,observations) in enumerate(updates,1):
+            elapsed += dt
+            dest = {}
+            for (wait,actors,y),bits in frontier.items():
+                for key,b in self.successors(p,yaw,tod,elapsed,wait+dt,actors,y,bits):
+                    # Known pickup update is after generation, before actor updates.
+                    if extra:
+                        key = key[0],key[1],key[2]+extra.get(str(index),0)
+                        if key[2]>=len(self.raw)-self.entries.bit_length():
+                            raise ValueError("draw tape too short for extra schedule")
+                    for boxes in observations:
+                        b = self.explain(key[1],b,boxes)
+                        if not b:
+                            break
+                    if b:
+                        dest[key] = dest.get(key,0) | b
+            frontier = dest
+            if not frontier:
+                break
+        return frontier
+
+
+class Trail:
+    """Measured marker centerline with a common Q12 perturbation.
+
+    Profiles are finite approximations, not an exhaustive inverse of motion.
+    """
+    def __init__(self, episode, log, spec):
+        start = min(spec['starts'])
+        end = spec['cut']
+        pts = []
+        for row in log:
+            m = row['map']
+            if (start<=row['t']<=end and m and m['key']==episode['map']
+                    and len(m['xz'])==1):
+                pts.append((row['t'],*(sum(r)//2 for r in m['xz'][0])))
+        if len(pts)<2:
+            raise ValueError('too few unambiguous marker samples')
+        self.t,self.x,self.z = np.asarray(pts).T
+        self.spec = spec
+        self.observed = [s for s in episode['samples'] if start<=s['t']<=end]
+        if not self.observed:
+            raise ValueError('no positive observations through cutoff')
+
+    def paths(self):
+        s = self.spec
+        for start,cycle in product(s['starts'],s['cycles']):
+            if not cycle or min(cycle)<1 or start>self.observed[0]['t']:
+                raise ValueError('invalid clock')
+            times, dt = [],[]
+            elapsed=0
+            while elapsed+cycle[len(dt)%len(cycle)] <= round((s['cut']-start)*1000):
+                dt.append(cycle[len(dt)%len(cycle)])
+                elapsed += dt[-1]
+                times.append(start+elapsed/1000)
+            grid = np.array(times)
+            if not times:
+                raise ValueError('no updates')
+            # Speed-smoothed heading uses only marker observations up to cut.
+            def interp(t):
+                return np.interp(t,self.t,self.x),np.interp(t,self.t,self.z)
+            x,z=interp(grid)
+            x0,z0=interp(grid-.25)
+            x1,z1=interp(grid+.25)
+            yaw=np.rint(np.arctan2(x1-x0,z1-z0)*TAU/math.tau).astype(int)
+            ix=[[] for _ in times]
+            for sample in self.observed:
+                j=np.searchsorted(grid,sample['t']+1e-6,side='right')-1
+                if j<0:
+                    raise ValueError('observation before first update')
+                ix[j].append(sample)
+            for dx,dz,angle,h,tod in product(s['dx'],s['dz'],s['angles'],s['heights'],s['tod']):
+                updates=[]
+                for i,step in enumerate(dt):
+                    p=(round(x[i])+dx,h,round(z[i])+dz)
+                    views=[]
+                    for sample in ix[i]:
+                        boxes=[]
+                        for k,species in enumerate(sample['boxes']):
+                            rectangle=sample['xywh'][k]
+                            region=world(rectangle,[[[p[0],p[0]],[p[2],p[2]]]],s['camera'])
+                            boxes.append((species,region))
+                        views.append(boxes)
+                    updates.append((step,p,int(yaw[i])+angle,views))
+                yield (start,cycle,dx,dz,angle,h,tod),updates
+
+
+def remaining(opening, births, profile, bits):
+    """For each required old-or-new assignment retain the SAME earlier Z.
+
+    A birth need not have been visible at cut. A later glimpse of the same
+    individual consumes nothing. Moving away and returning is allowed here.
+    """
+    if not profile:
+        yield (),bits
+        return
+    sp,*rest = profile
+    for other,allowed in remaining(opening,births,rest,bits):
+        yield (sp,)+other,allowed
+    for i,(_,group,draw) in enumerate(births):
+        ok = bits & (opening.species(group,sp)>>draw)
+        if ok:
+            yield from remaining(opening,births[:i]+births[i+1:],rest,ok)
+
+
+def extend(opening, pairs, frontier, frames, limits):
+    output = 0
+    for profile in demands(frames,minimal=False):
+        cache = {}
+        for (y,births),entry in frontier.items():
+            for need,z in remaining(opening,births,profile,entry):
+                cache[need] = cache.get(need,0) | (z<<y)
+        for need,at in cache.items():
+            if not need:
+                output |= spread(at,*limits['no_new'])
+                continue
+            end = slide(pairs,[[[sp] for sp in need]],at,limits['before'],
+                        limits['between'],limits['after'])
+            output |= reduce(or_,end.values(),0)
+    return output
+
+
+def signature(profile, shared):
+    start,cycle,dx,dz,angle,h,tod=profile
+    params=dict(cycle=tuple(cycle),dx=dx,dz=dz,angle=angle,height=h,tod=tod)
+    return tuple(params[k] for k in shared)
+
+
+def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), carry=None):
+    e=obs['episodes'][spec['episode']]
+    if spec['cut']>obs['last'] or min(spec['starts'])<obs.get('start',0):
+        raise ValueError('cut outside captured segment')
+    if e.get('errors'):
+        raise ValueError('burst needs reviewed detections, not a drop budget')
+    moving=spec.get("moving",False)
+    if assets is None:
+        assets=Assets(game.path)
+    a=Opening(game,e['map'],seed,*spec['entry'],max_updates=800 if moving else 130,assets=assets)
+    if moving:
+        from rolling import Field
+        model=Field(a,assets,game,e['map'],spec)
+    else:
+        model=a
+    window=a.entries
+    if entries is not None and isinstance(entries,int):
+        if shared:
+            raise ValueError('shared keys required for entry sets')
+        entries={():entries}
+    if entries and any(v & ~window for v in entries.values()):
+        raise ValueError('next entry range would truncate support')
+    schedule=spec.get('extra',{})
+    if any(not (str(i).isdigit() and 1<=int(i)<=a.max_updates and type(v) is int and v>=0)
+           for i,v in schedule.items()):
+        raise ValueError('bad post-generation draw schedule')
+    if any(str(int(k))!=k for k in schedule):
+        raise ValueError('extra keys must be decimal strings')
+    trail=Trail(e,log,spec)
+    summary={}
+    split={}
+    n=ok=0
+    traces=[]
+    for profile,updates in trail.paths():
+        n+=1
+        calibration=signature(profile,shared)
+        a.entries=window if entries is None else entries.get(calibration,0)
+        if not a.entries:
+            continue
+        if any(int(k)>len(updates) for k in schedule):
+            raise ValueError('extra event after cutoff for some clock')
+        result=model.solve(updates,profile[-1],schedule)
+        ok+=bool(result)
+        for (_,actors,y),bits in result.items():
+            live=tuple(m.birth for m in actors) if moving else actors
+            key=(y,tuple((a.geo.nodes[m.node]['id'],m.group,m.draw) for m in live))
+            summary[key]=summary.get(key,0)|bits
+            bucket=split.setdefault(calibration,{})
+            bucket[key]=bucket.get(key,0)|bits
+            if spec.get('trace'):
+                traces.append(dict(profile=profile,Y=y,births=key[1],
+                                   ms=[m.ms for m in live],Z_hex=hex(bits)))
+    out=dict(map=e['map'],cut=spec['cut'],samples=len(trail.observed),
+             hypotheses=n,supported=ok,classes=len(summary))
+    entries=reduce(or_,summary.values(),0)
+    at=reduce(or_,(bits<<y for (y,_),bits in summary.items()),0)
+    out.update(Z_count=entries.bit_count(),A_count=at.bit_count(),
+               Z=list(members(entries)),A=list(members(at)),
+               branches=[dict(Y=y,births=b,n=v.bit_count()) for (y,b),v in summary.items()])
+    if moving:
+        out.update(work=model.work,peak=model.peak)
+    if 'later' in spec:
+        end = spec['end']
+        if end < spec['cut'] or end>obs['last']:
+            raise ValueError('invalid observation end')
+        frames = [row['boxes'] for row in e['samples'] if spec['cut']<row['t']<=end]
+        by_key={}
+        pairs=Pairs(game,e['map'],a.raw)
+        for label,bucket in split.items():
+            tail=extend(a,pairs,bucket,frames,spec['later'])
+            if tail:
+                by_key[label]=tail
+        if carry is not None:
+            carry.update(by_key)
+        if shared:
+            out['partitions']=[dict(key=k,n=v.bit_count()) for k,v in by_key.items()]
+        r=reduce(or_,by_key.values(),0)
+        out.update(end=end,end_count=r.bit_count(),end_A=list(members(r)))
+    if traces:
+        out['trace']=traces
+    return out
+
+
+def connect(game, obs, log, spec, seed):
+    if 'fields' not in spec:
+        return analyze(game,obs,log,spec,seed)
+    from shrine_search import Shrine
+    assets = Assets(game.path)
+    entry = None
+    fields = []
+    shared=spec.get('shared',[])
+    last = -1
+    for field in spec['fields']:
+        if field['episode'] <= last:
+            raise ValueError('field order or duplicated episode')
+        last = field['episode']
+        if entry is not None:
+            entry = {k:spread(v,*field['gap']) for k,v in entry.items()}
+        after={}
+        result=analyze(game,obs,log,field,seed,entry,assets,shared,after)
+        fields.append(result)
+        if 'end_A' not in result:
+            raise ValueError('give a later block even for known zero-consumption tail')
+        entry=after
+        if not entry:
+            return dict(fields=fields,status='no support under these hypotheses')
+    if not fields:
+        raise ValueError('empty field list')
+    response = dict(fields=fields,shared=shared)
+    if 'to_shrine' in spec:
+        support=spread(reduce(or_,entry.values(),0),*spec['to_shrine'])
+        response['spawn']=Shrine(game,seed,support,spec.get('horizon',110),assets).search(spec['profiles'])
+    return response
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    for arg in ('rom','obs','log','config'):
+        p.add_argument(arg,type=Path)
+    p.add_argument('--seed',required=True,type=lambda x:int(x,0))
+    args=p.parse_args()
+    start=time.perf_counter()
+    result=connect(Game(args.rom),json.loads(args.obs.read_text(encoding='utf8')),
+                   [json.loads(x) for x in args.log.read_text(encoding='utf8').splitlines()],
+                   json.loads(args.config.read_text(encoding='utf8')),args.seed)
+    result['wall_s']=time.perf_counter()-start
+    print(json.dumps(result))

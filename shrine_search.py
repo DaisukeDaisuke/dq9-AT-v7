@@ -16,8 +16,8 @@ def scripts():
 
 
 class Shrine:
-    def __init__(self, game, seed, entries, horizon=110):
-        assets = Assets(game.path)
+    def __init__(self, game, seed, entries, horizon=110, assets=None):
+        assets = assets or Assets(game.path)
         start, = (e for e in assets.entries['D04M02'] if e['source']=='D04M01')
         x, self.y, z = start['raw']
         self.initial = (x, z, start['facing'], 0)
