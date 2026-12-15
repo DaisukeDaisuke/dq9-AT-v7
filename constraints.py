@@ -17,7 +17,7 @@ def tape(seed, stop):
     return out
 
 
-def demands(frames, errors=0):
+def demands(frames, errors=0, minimal=True):
     """Minimal multisets of physical births that can cover every image.
 
     Each item in a frame is a list of possible species at one distinct box.
@@ -42,6 +42,11 @@ def demands(frames, errors=0):
                 if cost <= errors:
                     key = tuple(sorted((Counter(profile) | current).elements()))
                     new[key] = min(new.get(key, cost), cost)
+        if not minimal:
+            # Fixed gap ceilings are not monotone under dropping constraints:
+            # removing a paired birth could exceed a between-pair ceiling.
+            state = new
+            continue
         # Dominated states can never lower the minimum end in a continuation.
         state = {}
         kept = []
@@ -50,7 +55,9 @@ def demands(frames, errors=0):
             if not any(c <= cost and p <= counts for p, c in kept):
                 kept.append((counts, cost))
                 state[key] = cost
-    return tuple(state)
+    if not minimal:
+        return tuple(state)
+    return tuple(k for k in state if not any(Counter(p) < Counter(k) for p in state))
 
 
 def mask(values):
@@ -167,7 +174,7 @@ def slide(pairs, frames, entries, before, between, after, errors=0):
     for gap in (before, between, after):
         if len(gap) != 2 or not 0 <= gap[0] <= gap[1]:
             raise ValueError('bad gap interval')
-    for p in demands(frames, errors):
+    for p in demands(frames, errors, minimal=False):
         if not p:
             raise ValueError("no trusted pair: leave total consumption unconstrained")
         max_width = before[1]+2*len(p)+(len(p)-1)*between[1]+after[1]
