@@ -96,11 +96,12 @@ def compatible(a, b, dt):
             math.dist(a['foot'], b['foot']) < min(56, 6+220*dt))
 
 
-def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None, titles=False):
+def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None, titles=False,
+            assets=None,listener=None,pace=False):
     # Require two consistent map samples and two detections. This is a
     # proposal filter, not proof of a real spawn, track or fresh map entry.
     begin = time.perf_counter()
-    assets = Assets(game.path)
+    assets = assets or Assets(game.path)
     maps = Maps(assets, [] if titles else keys)
     if titles:
         from vision.titles import load_font, Titles
@@ -118,7 +119,12 @@ def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None, tit
         if not species.issubset(set(matcher.species)):
             raise ValueError(f'rebuild bank including all species for {key}')
     episodes, prev, active, sample = [], None, None, 0
+    epoch=time.perf_counter()
     for t, top, bottom in frames(path, start, seconds, hz):
+        if pace:
+            remaining=t-start-(time.perf_counter()-epoch)
+            if remaining>0:
+                time.sleep(remaining)
         sample += 1
         if titles:
             title = names.read(top)
@@ -149,6 +155,8 @@ def observe(game, path, bank, keys, start, seconds, hz, threshold, log=None, tit
         if log:
             log.write(json.dumps(dict(t=t, map=m, hits=detected),
                                  default=lambda n:n.item())+'\n')
+        if listener and listener(epoch,t,m,episodes):
+            break
         prev = key, t, hits
     if not sample:
         raise ValueError('no samples from requested segment')

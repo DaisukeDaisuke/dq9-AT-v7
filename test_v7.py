@@ -86,6 +86,29 @@ class TestROM(unittest.TestCase):
     def setUpClass(cls):
         cls.game = Game(os.environ['ROM'])
 
+    def test_unseen_birth(self):
+        # Ch.40 conditional pose family, not video or a position estimate.
+        from burst import Opening
+        from resources import Q
+        from player.movement import PI
+        op=Opening(self.game,'F01',1,9,13)
+        pairs=set()
+        hidden=0
+        for z0 in range(-32607,-32287):
+            p=(42*Q+Q//2,Q,z0-480)
+            region=[[(37.5,38.5),(p[2]/Q+2,p[2]/Q+4)]]
+            for first in (False,True):
+                u=[(5000,p,PI,[])] if first else []
+                u.append((5000,p,PI//2,[[([56],region)]]))
+                for (_,actors,y),bits in op.solve(u,1).items():
+                    for z in members(bits):
+                        pairs.add((z,z+y))
+                        if z+y==14:
+                            hidden+=1
+                            self.assertEqual((z,y,op.geo.nodes[actors[0].node]['id']),(9,5,16))
+        self.assertEqual(hidden,217)
+        self.assertEqual(pairs,{(9,12),(9,14),(11,16),(13,16)})
+
     def test_initial(self):
         from dq9 import infer
         self.assertEqual(initial_scan_pairs(self.game.path),87)
@@ -103,6 +126,25 @@ class TestROM(unittest.TestCase):
         self.assertEqual(s.evaluate((0,30,0),trace=True)[2],
                          [dict(entry=34,update=91,clock=3003,B=96,raw=31693,metal=True)])
         self.assertEqual(s.evaluate((0,30,10))[0],0)
+
+    def test_pulses(self):
+        from controls import select
+        from constraints import spread
+        parents=interval(10,82)
+        gap=(0,2)
+        s=Shrine(self.game,1,spread(parents,*gap))
+        actions=[(0,30,0),(7,10,0,12,2,5),(3,8,0,1,25,1)]
+        clocks=[dict(ms=[33]),dict(ms=[33,33,34],input_delay=1)]
+        report=select(s,parents,gap,clocks,actions)
+        expected=set()
+        for cmd in actions:
+            if len(cmd)==3:
+                self.assertEqual(s.evaluate(cmd,input_delay=1),s.evaluate((cmd[0]+1,)+cmd[1:]))
+            targets=[{e['entry'] for e in s.evaluate(cmd,trace=True,**p)[2] if e['metal']} for p in clocks]
+            for a in members(parents):
+                if all(a+d in target for d in range(3) for target in targets):
+                    expected.add(a)
+        self.assertSetEqual(set(members(parents))-set(report['unresolved']),expected)
 
     def test_multiple_entries(self):
         s = Shrine(self.game,0x32741,interval(1,100))

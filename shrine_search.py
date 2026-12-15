@@ -50,20 +50,25 @@ class Shrine:
         f, options = self.geo.options((x, self.y, z), yaw)
         return int(f), tuple(point is not None for j, point in options)
 
-    def evaluate(self, script, ms=(33,), ticks=2, clock=0, trace=False):
+    def evaluate(self, script, ms=(33,), ticks=2, clock=0, trace=False,
+                 input_delay=0, timing=None):
         """Keyed by extra consumption, values are bitsets of D04M02 entry AT."""
-        if not ms or min(ms) < 1 or ticks not in (1,2,3) or clock < 0:
+        if isinstance(ticks,int):
+            ticks=(ticks,)
+        if (not ms or min(ms)<1 or max(ms)>50 or not ticks or min(ticks)<0 or
+                max(ticks)>3 or clock<0 or input_delay<0):
             raise ValueError("invalid time profile")
+        if len(script)%3 or any(type(x) is not int or x<0 for x in script):
+            raise ValueError("need a sequence of wait/up/down triples")
+        keys=[None]*input_delay
+        for j in range(0,len(script),3):
+            wait,up,down=script[j:j+3]
+            keys.extend([None]*wait+[self.up]*up+[self.down]*down)
         state, active, hits = self.initial, {0: self.entries}, 0
         events, worst = [], 0
-        wait, up, down = script
         for i in range(self.horizon):
-            key = None
-            if wait <= i < wait+up:
-                key = self.up
-            elif wait+up <= i < wait+up+down:
-                key = self.down
-            state = self.move(state, key, ticks)
+            key=keys[i] if i<len(keys) else None
+            state=self.move(state,key,ticks[i%len(ticks)])
             clock += ms[i % len(ms)]
             if clock < 1000:
                 continue
@@ -96,6 +101,8 @@ class Shrine:
                 hits |= win
                 if win:
                     worst = clock
+                    if timing is not None:
+                        timing[clock]=timing.get(clock,0)|win
                 if trace:
                     for a in members(good):
                         b = a+group+1
@@ -113,14 +120,14 @@ class Shrine:
             raise ValueError('need at least one timing profile')
         for action in scripts() if actions is None else actions:
             count += 1
-            hits, worst = self.entries, 0
+            hits, times = self.entries, {}
             for profile in profiles:
-                ok, t, _ = self.evaluate(action, **profile)
+                ok, t, _ = self.evaluate(action, timing=times, **profile)
                 hits &= ok
                 if not hits:
                     break
-                worst = max(t, worst)
             if hits:
+                worst=max(t for t,b in times.items() if hits & b)
                 covered |= hits
                 score = (-hits.bit_count(), worst, sum(action), action)
                 if best is None or score < best[0]:

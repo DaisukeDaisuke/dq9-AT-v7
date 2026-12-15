@@ -145,15 +145,23 @@ class Trail:
 
     Profiles are finite approximations, not an exhaustive inverse of motion.
     """
-    def __init__(self, episode, log, spec):
+    def __init__(self, episode, log, spec, assets=None):
         start = min(spec['starts'])
         end = spec['cut']
         pts = []
+        self.markers=[]
+        self.walk=spec.get('walk')
+        self.rejected=0
+        if self.walk:
+            from walking import initialize
+            self.motion,self.origin=initialize(assets,episode['map'],self.walk)
         for row in log:
             m = row['map']
-            if (start<=row['t']<=end and m and m['key']==episode['map']
-                    and len(m['xz'])==1):
-                pts.append((row['t'],*(sum(r)//2 for r in m['xz'][0])))
+            if start<=row['t']<=end and m and m['key']==episode['map'] and m['xz']:
+                if not self.walk or len(m["xz"]) <= self.walk.get("marker_cap",1):
+                    self.markers.append((row["t"],m["xz"]))
+                if len(m['xz'])==1:
+                    pts.append((row['t'],*(sum(r)//2 for r in m['xz'][0])))
         if len(pts)<2:
             raise ValueError('too few unambiguous marker samples')
         self.t,self.x,self.z = np.asarray(pts).T
@@ -189,10 +197,28 @@ class Trail:
                 if j<0:
                     raise ValueError('observation before first update')
                 ix[j].append(sample)
-            for dx,dz,angle,h,tod in product(s['dx'],s['dz'],s['angles'],s['heights'],s['tod']):
+            if self.walk:
+                from walking import steering,propose,mismatch
+                lead=self.walk['lead_ms']/1000
+                if lead<=0 or self.walk.get('slack',0)<0:
+                    raise ValueError('invalid physical trajectory parameters')
+                aims=steering(self.t,self.x,self.z,grid,lead)
+            for dx,dz,angle,h in product(s['dx'],s['dz'],s['angles'],s['heights']):
+                if self.walk:
+                    path=propose(self.motion,self.origin,aims,s.get('ticks',2),self.walk['wait'],
+                                 dx,dz,angle,self.walk.get('yaw'))
+                    error=mismatch(path,times,self.markers,self.origin,start)
+                    if error>self.walk.get('slack',0):
+                        self.rejected+=len(s['tod'])
+                        continue
                 updates=[]
                 for i,step in enumerate(dt):
-                    p=(round(x[i])+dx,h,round(z[i])+dz)
+                    if self.walk:
+                        p=(path[i].x,h,path[i].z)
+                        heading=path[i].yaw
+                    else:
+                        p=(round(x[i])+dx,h,round(z[i])+dz)
+                        heading=int(yaw[i])+angle
                     views=[]
                     for sample in ix[i]:
                         boxes=[]
@@ -201,8 +227,9 @@ class Trail:
                             region=world(rectangle,[[[p[0],p[0]],[p[2],p[2]]]],s['camera'])
                             boxes.append((species,region))
                         views.append(boxes)
-                    updates.append((step,p,int(yaw[i])+angle,views))
-                yield (start,cycle,dx,dz,angle,h,tod),updates
+                    updates.append((step,p,heading,views))
+                for tod in s['tod']:
+                    yield (start,cycle,dx,dz,angle,h,tod),updates
 
 
 def remaining(opening, births, profile, bits):
@@ -274,7 +301,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
         raise ValueError('bad post-generation draw schedule')
     if any(str(int(k))!=k for k in schedule):
         raise ValueError('extra keys must be decimal strings')
-    trail=Trail(e,log,spec)
+    trail=Trail(e,log,spec,assets)
     summary={}
     split={}
     n=ok=0
@@ -299,7 +326,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
                 traces.append(dict(profile=profile,Y=y,births=key[1],
                                    ms=[m.ms for m in live],Z_hex=hex(bits)))
     out=dict(map=e['map'],cut=spec['cut'],samples=len(trail.observed),
-             hypotheses=n,supported=ok,classes=len(summary))
+             hypotheses=n+trail.rejected,marker_rejected=trail.rejected,supported=ok,classes=len(summary))
     entries=reduce(or_,summary.values(),0)
     at=reduce(or_,(bits<<y for (y,_),bits in summary.items()),0)
     out.update(Z_count=entries.bit_count(),A_count=at.bit_count(),

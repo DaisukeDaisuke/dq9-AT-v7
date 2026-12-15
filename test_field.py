@@ -82,3 +82,22 @@ class TestField(TestCase):
         other=(99,[33,34],4,11,0,0,0)
         self.assertEqual(signature(p,['dx','cycle']),signature(other,['dx','cycle']))
         self.assertNotEqual(signature(p,['dx','dz']),signature(other,['dx','dz']))
+
+class TestMarker(TestCase):
+    def test_disjoint(self):
+        from walking import outside
+        self.assertEqual(outside((0,0),[[(-4,-2),(-1,1)],[(2,4),(-1,1)]]),2)
+
+    def test_fixed_step(self):
+        from walking import propose,mismatch
+        from player.movement import State
+        class Motion:
+            def step(self,s,key,ticks):
+                return State(s.x+ticks*(key is not None),s.z,s.yaw,0)
+            def touch(self,x,z):
+                return 0
+        start=dict(raw=[0,0,0],facing=0)
+        route=propose(Motion(),start,[(10,0)]*4,[1,2],1,0,0,0)
+        self.assertEqual([p.x for p in route],[0,2,3,5])
+        markers=[(.19,[[(0,0),(0,0)]]),(.4,[[(5,5),(0,0)]])]
+        self.assertEqual(mismatch(route,[.1,.2,.3,.4],markers,start,0),0)
