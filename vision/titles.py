@@ -67,3 +67,40 @@ class Titles:
         if score < .86:
             return None
         return dict(title=title,keys=keys,xy=[x,y],score=round(score,4))
+
+
+class AnchoredTitles(Titles):
+    """All ROM names, comparing only likely left/right title-box positions.
+
+    A name token need not be unique: preserve every key with the same name.
+    """
+    def __init__(self,font,names):
+        super().__init__(font,names)
+        self.batches=[]
+        for width in sorted({v[0].shape[1] for v in self.templates.values()}):
+            items=[(name,v) for name,v in self.templates.items() if v[0].shape[1]==width]
+            positions=[(x,y) for y in (2,3,4)
+                       for x in sorted({*range(3,15),*range(max(0,256-width-18),max(1,256-width-3))})
+                       if x+width<=256]
+            if not positions:continue
+            rows=np.stack([v[0].ravel() for _,v in items])
+            rows-=rows.mean(axis=1,keepdims=True)
+            rows/=np.maximum(1.,np.linalg.norm(rows,axis=1,keepdims=True))
+            self.batches.append((width,items,positions,rows))
+
+    def scores(self,top):
+        band=cv2.cvtColor(top[:18],cv2.COLOR_BGR2GRAY).astype(np.float32)
+        for width,items,positions,rows in self.batches:
+            screen=np.stack([band[y:y+10,x:x+width].ravel() for x,y in positions])
+            screen-=screen.mean(axis=1,keepdims=True)
+            norms=np.linalg.norm(screen,axis=1)
+            screen/=np.maximum(1.,norms)[:,None]
+            sim=cv2.gemm(rows,screen,1,None,0,flags=cv2.GEMM_2_T)
+            sim[:,norms<14*np.sqrt(width*10)]=0
+            indices=sim.argmax(axis=1)
+            for i,j in enumerate(indices):
+                score=float(sim[i,j])
+                if score>=.78:
+                    x,y=positions[j]
+                    name,(_,keys)=items[i]
+                    yield score,name,keys,x,y

@@ -21,18 +21,24 @@ def world(rect, markers, calibration):
         return None
     x,y,w,h = rect
     out = []
+    tx=x+w/2-calibration['anchor'][0]
+    tz=y+h-calibration['anchor'][1]
+    tilt=calibration.get('tilt',[0.,0.])
+    denom=[1.-a*tz for a in tilt]
+    if min(denom)<=.25 or len(denom)!=2:
+        raise ValueError('camera tilt singular or invalid at sample')
     for box in markers:
         pair = []
-        for limits, v, k in zip(box, [x+w/2, y+h], ('x','z')):
+        for limits, d, k in zip(box, [tx,tz], ('x','z')):
             p, q = calibration[k]
             if not 0 < p <= q:
                 raise ValueError('positive pixels/unit interval required')
-            d = v-calibration['anchor'][len(pair)]
+            shifts=[d/u/f for f in denom for u in (p,q)]
             error = calibration['error']
             if error < 0:
                 raise ValueError('negative world residual')
-            pair.append((limits[0]/4096+min(d/p,d/q)-error,
-                         limits[1]/4096+max(d/p,d/q)+error))
+            pair.append((limits[0]/4096+min(shifts)-error,
+                         limits[1]/4096+max(shifts)+error))
         out.append(pair)
     return out
 

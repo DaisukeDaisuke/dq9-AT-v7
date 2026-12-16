@@ -1,6 +1,8 @@
 *
 !*/
 !*.py
+!*.cpp
+!CMakeLists.txt
 !*.md
 !requirements.txt
 !LICENSE

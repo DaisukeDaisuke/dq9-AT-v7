@@ -68,3 +68,40 @@ def initialize(assets,key,params):
     if len(origins)!=1:
         raise ValueError('need unambiguous ROM warp source')
     return Motion(assets),origins[0]
+
+
+def arrow_track(motion,origin,grid,aims,signals,ticks,wait,dx,dz,angle,start_yaw,
+                max_gap=.18,xscale=1.,offset=0.,weight=.5):
+    """Causal control samples + marker-aim fallback across missing arrow.
+
+    An arrow indicates desired touch bearing, not the current turn direction.
+    The physical route still has to pass the same marker domains. Recent
+    missing arrow is not assumed release (could be obscured).
+    """
+    ts=[row[0] for row in signals]
+    x,_,z=origin['raw']
+    bearing=origin['facing'] if start_yaw is None else start_yaw
+    if bearing is None:
+        raise ValueError('starting yaw required for this warp')
+    state=State(x,z,bearing,0)
+    turn=angle*tau/TAU
+    out=[]
+    for i,when in enumerate(grid):
+        x,z=aims[i]
+        j=bisect_right(ts,when+offset)-1
+        key=None
+        if i>=wait:
+            ax,az=x+dx-state.x,z+dz-state.z
+            if j>=0 and when+offset-ts[j]<=max_gap:
+                v=signals[j][1]
+                mx,mz=v[0]*xscale,v[1]
+                length=max(1,(ax*ax+az*az)**.5)
+                norm=(mx*mx+mz*mz)**.5
+                ax,az=(1-weight)*ax/length+weight*mx/norm,(1-weight)*az/length+weight*mz/norm
+            rad=atan2(ax,az)+turn
+            key=motion.touch(round(80*sin(rad)),round(80*cos(rad)))
+        step=ticks if isinstance(ticks,int) else ticks[i%len(ticks)]
+        if step not in (0,1,2,3):raise ValueError('unsupported movement tick')
+        state=motion.step(state,key,step)
+        out.append(state)
+    return out

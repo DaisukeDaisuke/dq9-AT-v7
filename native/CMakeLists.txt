@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+project(dq9_v7_native LANGUAGES CXX)
+add_library(dq9v7 SHARED field.cpp)
+target_compile_features(dq9v7 PRIVATE cxx_std_20)
+set_target_properties(dq9v7 PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)

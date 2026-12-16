@@ -39,13 +39,17 @@ def frames(path, start, seconds, sample):
             last = t
             if t >= start + seconds:
                 break
-            if t+1e-6 < due:
+            # Some MKV timebases round decoded 60Hz PTS to milliseconds.
+            # An update at 0.033 must not be dropped for a 0.033333 target.
+            # Tolerance is smaller than half of any supported sample period.
+            eps=min(.00075,.20/sample)
+            if t+eps < due:
                 continue
             ok, frame = cap.retrieve()
             if not ok:
                 raise ValueError('decode failure')
             yield t, *screens(frame)
-            due = start+(math.floor((t-start+1e-6)*sample)+1)/sample
+            due = start+(math.floor((t-start+eps)*sample)+1)/sample
     finally:
         cap.release()
 

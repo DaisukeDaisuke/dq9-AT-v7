@@ -1,0 +1,64 @@
+import os
+from random import Random
+import unittest
+
+from burst import Opening
+from constraints import interval
+from native_field import NativeField
+from resources import Game,Q
+from rolling import Field
+from rom.rom_assets import Assets
+
+
+@unittest.skipUnless(os.getenv('ROM') and os.getenv('DQ9_FIELD_LIB'),
+                     'set ROM and Clang-built DQ9_FIELD_LIB')
+class TestNative(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.game=Game(os.environ['ROM'])
+        cls.assets=Assets(cls.game.path)
+
+    def test_full_branch_equivalence(self):
+        g=self.game;assets=self.assets
+        rng=Random(171)
+        for key in ('F05','F06'):
+            op=Opening(g,key,0x32741,0,514,max_updates=420,assets=assets)
+            config=dict(ticks=[2,2,3],effective_ms=[33,34,33])
+            py=Field(op,assets,g,key,config)
+            native=NativeField(op,assets,g,key,config)
+            for i in range(6):
+                tod=i%2
+                op.entries=interval(i+2,514-i*11)
+                j=rng.randrange(len(op.geo.points))
+                x,h,z=op.geo.points[j]
+                yaw=rng.randrange(25736)
+                trajectory=[]
+                for t in range(287):
+                    p=(x+t*(170-20*i),h,z+t*(50-32*i))
+                    extra_dt=([1,0,0,0,0][t%5] if i%2 else 0)
+                    # Region tests, collisions, discovery and partial
+                    # cohort bitsets; species and pool come from game ROM.
+                    dt=33+extra_dt
+                    args=(dt,p,yaw,[])
+                    if t%17==0:args=(*args,rng.choice((1,2,3)))
+                    trajectory.append(args)
+                schedule={'33':2,'90':1,'181':2}
+                actual=native.solve(trajectory,tod,schedule)
+                expected=py.solve(trajectory,tod,schedule)
+                self.assertEqual(actual,expected)
+                # A positive observation may keep one actor while rejecting
+                # others with the same motion but a different R[B].
+                if expected:
+                    for st in expected:
+                        actors=st[1]
+                        if not actors:continue
+                        a=actors[0]
+                        area=[[(a.point[0]/Q-.5,a.point[0]/Q+.5),(a.point[2]/Q-.5,a.point[2]/Q+.5)]]
+                        group=next(g for g in op.groups if g['id']==a.group)
+                        types=[t for t,_ in group['entries']][:2]
+                        last=trajectory[-1]
+                        trajectory[-1]=(*last[:3],[[(types,area)]],*last[4:])
+                        self.assertEqual(native.solve(trajectory,tod,schedule),py.solve(trajectory,tod,schedule))
+                        break
+            self.assertEqual(native.work,py.work)
+            self.assertEqual(native.peak,py.peak)

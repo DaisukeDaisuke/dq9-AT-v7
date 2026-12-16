@@ -42,6 +42,27 @@ def proposals(bgr):
             yield x+2,y+2,w-4,h-4
 
 
+def expanded(image):
+    """Proposal evidence only. Model matching is still against ROM poses."""
+    b,g,r=cv2.split(image)
+    # Tiny salient parts can seed a box even when foliage connects the
+    # silhouette to the background, or the body is partly clipped.
+    planes=(cv2.subtract(b,g),cv2.subtract(r,g),cv2.subtract(g,r))
+    for plane in planes:
+        for limit in (21,45,70):
+            mask=(plane>limit).astype(np.uint8)
+            _,_,stats,_=cv2.connectedComponentsWithStats(mask)
+            for x,y,w,h,n in stats[1:]:
+                if not (9<=n<=1250 and 3<=w<=50 and 3<=h<=57):continue
+                if w*h>3.5*n or (x>212 and y<33):continue
+                for ax,ay in ((.20,.23),(.12,.42),(.37,.42)):
+                    if min(w,h)<5 and max(w,h)<9 and ax!=.20:continue
+                    u=max(2,int(x-ax*w)-1);v=max(2,int(y-ay*h)-1)
+                    x1=min(254,int(x+(1+ax)*w)+2);y1=min(190,int(y+(1+ay)*h)+3)
+                    if 7<=min(x1-u,y1-v)<=max(x1-u,y1-v)<=85:
+                        yield u,v,x1-u,y1-v
+
+
 def edges(image):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     x = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
@@ -163,15 +184,22 @@ class RomMatcher:
         score = np.where((contour<.7)&(texture<.35),0,np.minimum(score,1.))
         return idx, score, (contour,texture,hue,penalty)
 
-    def locate(self, image, allowed=None):
+    def locate(self, image, allowed=None, seeds=(), extra=False, weak=None):
         if image.shape != (192,256,3):
             raise ValueError('expected one DS screen, 256x192 BGR')
         if allowed is not None and not set(self.species).intersection(allowed):
             return []
-        boxes = list(dict.fromkeys(proposals(image)))
+        original=list(proposals(image))
+        added=list(expanded(image)) if extra else []
+        base=set(original)
+        boxes = list(dict.fromkeys([*original,*added,*seeds]))
+        novel=set(added)-base
+        thresh=self.threshold if weak is None else weak
         if not boxes:
             return []
         idx, scores, _ = self.compare(image,boxes,allowed)
+        for j,box in enumerate(boxes):
+            if box not in base:scores[:,j]-=.025 if box not in novel else .015
         # Global re-levelling can distort the colour of the party. Use it only
         # to recover small, low-colour candidates. Still compare ALL rivals.
         if self.small_gray[idx].any():
@@ -182,12 +210,13 @@ class RomMatcher:
                     _,more,_ = self.compare(enhanced,extra,allowed)
                     take = self.small_gray[idx[more.argmax(axis=0)]]
                     boxes.extend(b for b,keep in zip(extra,take) if keep)
+                    base.update(b for b,keep in zip(extra,take) if keep)
                     scores = np.hstack([scores,more[:,take]-.04])
         hits = []
         for j in np.argsort(-scores.max(axis=0)):
             i = idx[scores[:,j].argmax()]
             score = float(scores[:,j].max())
-            if score < self.threshold:
+            if score < thresh:
                 break
             sid = int(self.species[i])
             x,y,w,h = boxes[j]
@@ -200,6 +229,8 @@ class RomMatcher:
                         hit['species'] = None
                     break
             else:
+                variants=sorted(set(int(v) for v in self.species[idx][scores[:,j]>=max(thresh-.01,score-.055)]))
                 hits.append(dict(species=sid if score-other>.04 else None,score=round(score,4),
-                                 xywh=[x,y,w,h],foot=[x+w//2,y+h],view=self.keys[i]))
+                                 xywh=[x,y,w,h],foot=[x+w//2,y+h],view=self.keys[i],
+                                 options=variants,native_proposal=boxes[j] in base or boxes[j] in novel))
         return hits

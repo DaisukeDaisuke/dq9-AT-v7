@@ -118,7 +118,8 @@ class Opening:
             raise ValueError('too many updates for this opening')
         frontier = {(0,(),0): self.entries}
         elapsed=0
-        for index,(dt,p,yaw,observations) in enumerate(updates,1):
+        for index,step in enumerate(updates,1):
+            dt,p,yaw,observations=step[:4]
             elapsed += dt
             dest = {}
             for (wait,actors,y),bits in frontier.items():
@@ -150,6 +151,8 @@ class Trail:
         end = spec['cut']
         pts = []
         self.markers=[]
+        self.signals=[]
+        self.rendered=[]
         self.walk=spec.get('walk')
         self.rejected=0
         if self.walk:
@@ -157,6 +160,10 @@ class Trail:
             self.motion,self.origin=initialize(assets,episode['map'],self.walk)
         for row in log:
             m = row['map']
+            if self.spec.get('render_clock') and start-.051<=row['t']<=end+.07:
+                self.rendered.extend(q for q in row.get('render',()) if start-.05<=q['t']<=end)
+            if start<=row['t']<=end and m and m['key']==episode['map'] and row.get('arrow'):
+                self.signals.append((row['t'],row['arrow']['direction']))
             if start<=row['t']<=end and m and m['key']==episode['map'] and m['xz']:
                 if not self.walk or len(m["xz"]) <= self.walk.get("marker_cap",1):
                     self.markers.append((row["t"],m["xz"]))
@@ -172,16 +179,34 @@ class Trail:
 
     def paths(self):
         s = self.spec
-        for start,cycle in product(s['starts'],s['cycles']):
-            if not cycle or min(cycle)<1 or start>self.observed[0]['t']:
-                raise ValueError('invalid clock')
-            times, dt = [],[]
-            elapsed=0
-            while elapsed+cycle[len(dt)%len(cycle)] <= round((s['cut']-start)*1000):
-                dt.append(cycle[len(dt)%len(cycle)])
-                elapsed += dt[-1]
-                times.append(start+elapsed/1000)
+        render=s.get('render_clock')
+        if render:
+            from vision.clock import from_records,make_updates
+            if not self.rendered:
+                raise ValueError('render clock requires a --clock observation stream')
+            events=list(from_records(self.rendered,render.get('magnitude',.7),render.get('coverage',.11)))
+            chronology=(('render',phase) for phase in render.get('lead',[0,1]))
+            clocks=list(chronology)
+        else:
+            clocks=s['cycles']
+        for start,cycle in product(s['starts'],clocks):
+            if start>self.observed[0]['t']:
+                raise ValueError('start after first enemy observation')
+            times, dt,tick = [],[],None
+            if render:
+                update=make_updates(events,start,s['cut'],lead=cycle[-1])
+                for t,ms,k in update:
+                    times.append(t);dt.append(ms)
+                tick=[k for _,_,k in update]
+            else:
+                if not cycle or min(cycle)<1:raise ValueError('invalid clock')
+                elapsed=0
+                while elapsed+cycle[len(dt)%len(cycle)] <= round((s['cut']-start)*1000):
+                    dt.append(cycle[len(dt)%len(cycle)])
+                    elapsed+=dt[-1]
+                    times.append(start+elapsed/1000)
             grid = np.array(times)
+            self.current_times=grid
             if not times:
                 raise ValueError('no updates')
             # Speed-smoothed heading uses only marker observations up to cut.
@@ -198,15 +223,21 @@ class Trail:
                     raise ValueError('observation before first update')
                 ix[j].append(sample)
             if self.walk:
-                from walking import steering,propose,mismatch
+                from walking import steering,propose,mismatch,arrow_track
                 lead=self.walk['lead_ms']/1000
                 if lead<=0 or self.walk.get('slack',0)<0:
                     raise ValueError('invalid physical trajectory parameters')
                 aims=steering(self.t,self.x,self.z,grid,lead)
             for dx,dz,angle,h in product(s['dx'],s['dz'],s['angles'],s['heights']):
                 if self.walk:
-                    path=propose(self.motion,self.origin,aims,s.get('ticks',2),self.walk['wait'],
-                                 dx,dz,angle,self.walk.get('yaw'))
+                    if self.walk.get('arrow'):
+                        path=arrow_track(self.motion,self.origin,times,aims,self.signals,tick or s.get('ticks',2),
+                                         self.walk['wait'],dx,dz,angle,self.walk.get('yaw'),
+                                         self.walk.get('max_gap',.18),self.walk.get('xscale',1.),
+                                         self.walk.get('arrow_offset',0.),self.walk.get('arrow_weight',.5))
+                    else:
+                        path=propose(self.motion,self.origin,aims,tick or s.get('ticks',2),self.walk['wait'],
+                                     dx,dz,angle,self.walk.get('yaw'))
                     error=mismatch(path,times,self.markers,self.origin,start)
                     if error>self.walk.get('slack',0):
                         self.rejected+=len(s['tod'])
@@ -227,7 +258,7 @@ class Trail:
                             region=world(rectangle,[[[p[0],p[0]],[p[2],p[2]]]],s['camera'])
                             boxes.append((species,region))
                         views.append(boxes)
-                    updates.append((step,p,heading,views))
+                    updates.append((step,p,heading,views,tick[i]) if tick else (step,p,heading,views))
                 for tod in s['tod']:
                     yield (start,cycle,dx,dz,angle,h,tod),updates
 
@@ -284,7 +315,13 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
         assets=Assets(game.path)
     a=Opening(game,e['map'],seed,*spec['entry'],max_updates=800 if moving else 130,assets=assets)
     if moving:
-        from rolling import Field
+        backend=spec.get('backend','python')
+        if backend=='native':
+            from native_field import NativeField as Field
+        elif backend=='python':
+            from rolling import Field
+        else:
+            raise ValueError('unknown moving-field backend')
         model=Field(a,assets,game,e['map'],spec)
     else:
         model=a
@@ -313,6 +350,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
     split={}
     n=ok=runs=0
     traces=[]
+    paths=[]
     phases={}
     if entries is not None:
         for key,bits in entries.items():
@@ -328,6 +366,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
             group[phase]=group.get(phase,0)|bits
     for profile,updates in trail.paths():
         n+=1
+        index=n-1
         calibration=signature(profile,shared)
         if entries is None:
             incoming={pickup.start if pickup else None:window}
@@ -369,7 +408,20 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
                     if spec.get('trace'):
                         traces.append(dict(profile=profile,Y=y,births=key[1],
                                            ms=[m.ms for m in live],Z_hex=hex(valid),
-                                           at_start=phase,scan_draws=draws,partition=label))
+                                           at_start=phase,scan_draws=draws,partition=label,
+                                           path_index=index))
+        if survived and spec.get('pose_trace'):
+            # Sample the exact per-profile state step AT those PTS values.
+            # Clock advancement comes from Trail, not a coordinate index.
+            times=trail.current_times
+            stamps=spec['pose_trace']
+            poses=[]
+            for t in stamps:
+                j=np.searchsorted(times,t+1e-7,side='right')-1
+                if j>=0:
+                    _,p,yaw,_=updates[j][:4]
+                    poses.append((t,p,yaw))
+            paths.append(dict(path_index=index,profile=profile,poses=poses))
         ok+=survived
     out=dict(map=e['map'],cut=spec['cut'],samples=len(trail.observed),
              hypotheses=n+trail.rejected,marker_rejected=trail.rejected,
@@ -403,6 +455,8 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
         out.update(end=end,end_count=r.bit_count(),end_A=list(members(r)))
     if traces:
         out['trace']=traces
+    if paths:
+        out['pose_paths']=paths
     return out
 
 

@@ -231,13 +231,14 @@ class Field:
         t=clock=0
         if len(updates)>self.op.max_updates:
             raise ValueError('too many updates')
-        for index,(dt,p,yaw,observations) in enumerate(updates,1):
+        for index,step in enumerate(updates,1):
+            dt,p,yaw,observations=step[:4]
             self.peak=max(self.peak,len(frontier))
             self.work+=len(frontier)
             effective=dt if self.effective is None else self.effective[(index-1)%len(self.effective)]
             clock+=dt
             t+=effective
-            self.step_ticks=(self.ticks if isinstance(self.ticks,int)
+            self.step_ticks=(step[4] if len(step)>4 else self.ticks if isinstance(self.ticks,int)
                              else self.ticks[(index-1)%len(self.ticks)])
             dest={}
             for (wait,actors,y),bits in frontier.items():
