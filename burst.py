@@ -24,6 +24,14 @@ from rom.rom_assets import Assets
 from tracks import world
 
 
+class EntryWindowError(ValueError):
+    """Finite entry window would erase an incoming parent history."""
+
+
+class InsufficientObservationError(ValueError):
+    """Missing video evidence cannot support a physical trajectory."""
+
+
 @dataclass(frozen=True)
 class Birth:
     node: int
@@ -158,6 +166,14 @@ class Trail:
         self.walk=spec.get('walk')
         self.terrain=terrain
         self.rejected=0
+        self.marker_clock=self.walk and self.walk.get('marker_clock')
+        if self.marker_clock:
+            self.marker_scale=assets.configs[episode['map']]['scale']
+        self.crossings=[]
+        self.clock_tested=0
+        self.clock_compatible=0
+        self.clock_best_failures=None
+        last_cell=None
         if self.walk:
             from walking import initialize
             self.motion,self.origin=initialize(assets,episode['map'],self.walk)
@@ -172,13 +188,19 @@ class Trail:
                     self.markers.append((row["t"],m["xz"]))
                 if len(m['xz'])==1:
                     pts.append((row['t'],*(sum(r)//2 for r in m['xz'][0])))
+                    if self.marker_clock and m.get('cell'):
+                        a,b=m.get('last_pixel_change') or (None,None)
+                        if (last_cell and a is not None and abs(a-last_cell[0])<1e-4 and
+                                abs(b-row['t'])<1e-4 and 0<b-a<=self.marker_clock.get('max_gap',.15)):
+                            self.crossings.append((a,b,last_cell[1],m['cell']))
+                        last_cell=(row['t'],m['cell'])
         if len(pts)<2:
-            raise ValueError('too few unambiguous marker samples')
+            raise InsufficientObservationError('too few unambiguous marker samples')
         self.t,self.x,self.z = np.asarray(pts).T
         self.spec = spec
         self.observed = [s for s in episode['samples'] if start<=s['t']<=end]
         if not self.observed:
-            raise ValueError('no positive observations through cutoff')
+            raise InsufficientObservationError('no positive observations through cutoff')
         self.relative={}
         for sample in self.observed:
             offsets=[]
@@ -187,7 +209,8 @@ class Trail:
                 if spec.get('score_slack') and 'confidence' in sample:
                     residual=spec['score_slack']*max(0.,.90-sample['confidence'][k])
                     calibration=dict(calibration,error=calibration['error']+residual)
-                region=world(sample['xywh'][k],[[[0,0],[0,0]]],calibration)
+                region=(world(sample['xywh'][k],[[[0,0],[0,0]]],calibration)
+                        if spec.get('enemy_geometry',True) else None)
                 offsets.append((species,region))
             self.relative[id(sample)]=offsets
 
@@ -205,8 +228,10 @@ class Trail:
         else:
             clocks=s['cycles']
         for start,cycle in product(s['starts'],clocks):
+            combinations=len(s['dx'])*len(s['dz'])*len(s['angles'])*len(s['heights'])*len(s['tod'])
             if start>self.observed[0]['t']:
-                raise ValueError('start after first enemy observation')
+                self.rejected+=combinations
+                continue
             times, dt,tick = [],[],None
             if render:
                 update=make_updates(events,start,s['cut'],lead=cycle[-1])
@@ -222,8 +247,9 @@ class Trail:
                     times.append(start+elapsed/1000)
             grid = np.array(times)
             self.current_times=grid
-            if not times:
-                raise ValueError('no updates')
+            if not times or self.observed[0]['t']<times[0]-1e-6:
+                self.rejected+=combinations
+                continue
             # Speed-smoothed heading uses only marker observations up to cut.
             def interp(t):
                 return np.interp(t,self.t,self.x),np.interp(t,self.t,self.z)
@@ -258,6 +284,16 @@ class Trail:
                     if error>self.walk.get('slack',0):
                         self.rejected+=len(s['tod'])
                         continue
+                    if self.marker_clock and self.crossings:
+                        from walking import marker_clock_score
+                        scale=self.marker_scale
+                        _,failures=marker_clock_score(path,times,self.origin,self.crossings,scale,
+                               self.marker_clock.get('bias_limit',3),self.marker_clock.get('jitter_s',.067),
+                               self.marker_clock.get('pixel_slack',2))
+                        self.clock_tested+=len(s['tod'])
+                        self.clock_compatible+=len(s['tod'])*(failures==0)
+                        if self.clock_best_failures is None or failures<self.clock_best_failures:
+                            self.clock_best_failures=failures
                 updates=[]
                 altitude=self.origin['raw'][1] if self.walk and self.terrain else h
                 for i,step in enumerate(dt):
@@ -360,7 +396,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
             raise ValueError('shared keys required for entry sets')
         entries={():entries}
     if entries and any(v & ~window for v in entries.values()):
-        raise ValueError('next entry range would truncate support')
+        raise EntryWindowError('next entry range would truncate support')
     schedule=spec.get('extra',{})
     if any(not (str(i).isdigit() and 1<=int(i)<=a.max_updates and type(v) is int and v>=0)
            for i,v in schedule.items()):
@@ -395,7 +431,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
             else:
                 label,phase=key,None
             if bits & ~window:
-                raise ValueError('next field window excludes an incoming history')
+                raise EntryWindowError('next field window excludes an incoming history')
             group=phases.setdefault(label,{})
             group[phase]=group.get(phase,0)|bits
     for profile,updates in trail.paths():
@@ -460,16 +496,22 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
                     bucket=split.setdefault(label,{})
                     bucket[key]=bucket.get(key,0)|valid
                     if spec.get('trace'):
-                        traces.append(dict(profile=profile,Y=y,births=key[1],
-                                           ms=[m.ms for m in live],Z_hex=hex(valid),
-                                           at_start=phase,scan_draws=draws,partition=label,
-                                           path_index=index))
+                        t=dict(profile=profile,Y=y,births=key[1],ms=[m.ms for m in live],
+                               at_start=phase,scan_draws=draws,partition=label,path_index=index)
+                        if spec.get('trace_raw'):
+                            t['Z_raw']=valid
+                        else:
+                            t['Z_hex']=hex(valid)
+                        traces.append(t)
         if survived and poses:
             paths.append(dict(path_index=index,profile=profile,poses=poses))
         ok+=survived
     out=dict(map=e['map'],cut=spec['cut'],samples=len(trail.observed),
              hypotheses=n+trail.rejected,marker_rejected=trail.rejected,
              supported=ok,classes=len(summary),solves=runs)
+    if trail.marker_clock:
+        out['marker_clock_diagnostic']=dict(crossings=len(trail.crossings),tested=trail.clock_tested,
+                           compatible=trail.clock_compatible,best_failures=trail.clock_best_failures)
     if pickup:
         out['pickup']=dict(spring=pickup.spring,first_end=pickup.end,
                            sites_due=len(pickup.free),past_minimum=pickup.minimum)
@@ -571,7 +613,7 @@ def connect(game, obs, log, spec, seed):
     if not fields:
         raise ValueError('empty field list')
     response = dict(fields=fields,shared=shared,seed=seed)
-    if 'to_shrine' in spec:
+    if spec.get('legacy_spawn_study') is True and 'to_shrine' in spec:
         response['spawn']=decide(game,seed,spec,entry,assets)
     return response
 

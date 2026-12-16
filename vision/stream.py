@@ -107,14 +107,15 @@ class Tracker:
             colored=(a['count']>=self.min_frames+1 and a['high']>=.61)
             dual=a['count']>=self.min_frames+1 and a['independent']>=3 and a['high']>=.63 and h.get('rom_dual')
             if not high and not regular and not (colored and h.get('pigment_core')) and not dual:continue
-            stable.append(dict(h,track=a['id'],seen=a['count'],options=a['species'],
-                               confidence='strong' if h['score']>=self.strong else 'follow'))
+            tag=('provisional' if h.get('appearance_path')=='pigment_only'
+                 else 'strong' if h['score']>=self.strong else 'follow')
+            stable.append(dict(h,track=a['id'],seen=a['count'],options=a['species'],confidence=tag))
         return stable
 
 
 def observation(game,assets,path,bank,start,seconds,hz,maps=None,min_frames=3,pace=False,
-                threshold=.65,raw=False,clock=False,wide=False,pigment=False,corroborate=False):
-    reader=MapReader(assets,game.path,maps)
+                threshold=.65,raw=False,clock=False,wide=False,pigment=False,corroborate=False,stable_marker=False):
+    reader=MapReader(assets,game.path,maps,stable_marker)
     battle=BattleHUD(reader.font)
     tracker=Tracker(min_frames,strong=threshold)
     # Read original bytes only; never download/fetch a trained model.
@@ -179,6 +180,7 @@ def main():
     cli.add_argument('--wide',action='store_true')
     cli.add_argument('--pigment',action='store_true')
     cli.add_argument('--corroborate',action='store_true')
+    cli.add_argument('--stable-marker',action='store_true')
     cli.add_argument('--threshold',type=float,default=.65)
     cli.add_argument('--min-frames',type=int,default=3)
     a=cli.parse_args()
@@ -189,7 +191,7 @@ def main():
     g=Game(a.rom);assets=Assets(g.path)
     counts=Counter()
     for row in observation(g,assets,a.capture,a.bank,a.start,a.seconds,a.hz,a.maps,
-                           a.min_frames,a.pace,a.threshold,a.raw,a.clock,a.wide,a.pigment,a.corroborate):
+                           a.min_frames,a.pace,a.threshold,a.raw,a.clock,a.wide,a.pigment,a.corroborate,a.stable_marker):
         print(json.dumps(row,separators=(',',':')),flush=True)
         counts['rows']+=1;counts['scanned']+=row['scanned']
         counts['accepted']+=len(row['hits'])

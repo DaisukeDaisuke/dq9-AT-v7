@@ -55,10 +55,14 @@ class Actor(NamedTuple):
         return self.birth.group
 
 
+class UnsupportedFieldModel(ValueError):
+    """This field or its ROM response table needs a separate model."""
+
+
 class Field:
     def __init__(self,opening,assets,game,key,spec):
         if key not in ('F05','F06'):
-            raise ValueError('moving model restricted to F05/F06')
+            raise UnsupportedFieldModel('moving model restricted to F05/F06')
         self.op=opening
         self.geo=opening.geo
         self.motion=Motion(assets)
@@ -87,7 +91,7 @@ class Field:
             for sp,w in g['entries']:
                 mode,level,detect,_,low=self.table[sp]
                 if mode!=1 or level>3 or detect>4 or low>1:
-                    raise ValueError('unmodeled actor behaviour')
+                    raise UnsupportedFieldModel('unmodeled actor behaviour')
                 key=(level,detect,low)
                 unique[key]=unique.get(key,0)|opening.species(g['id'],sp)
             self.rules[g['id']]=unique

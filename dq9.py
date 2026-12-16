@@ -85,7 +85,7 @@ def infer(game, observations, seed, lower=0, stop=100000, plan=None):
         report['end'] = list(members(at))
         if not at:
             report['status'] = 'inconsistent window or observations'
-        elif 'to_shrine' in plan:
+        elif plan.get('legacy_spawn_study') is True and 'to_shrine' in plan:
             support = spread(at, *plan['to_shrine'])
             report['spawn'] = Shrine(game, seed, support, plan.get('horizon',110)).search(
                 plan['profiles'])
@@ -100,7 +100,7 @@ def run():
         q = sub.add_parser(name)
         q.add_argument('--seed', type=lambda x:int(x,0), required=True)
         if name=='spawn':
-            q.add_argument('entry', nargs='+', type=int)
+            q.add_argument('entry',type=int,help='known current AT at the shrine starting state')
             q.add_argument('--profiles', type=json.loads, default=[dict(ms=[33])])
             q.add_argument('--horizon', type=int, default=110)
             continue
@@ -126,7 +126,7 @@ def run():
     def encode(obj):
         return json.dumps(obj, ensure_ascii=False, indent=2, default=lambda x:x.item())
     if args.command=='spawn':
-        bits = reduce(or_, (interval(a,a) for a in args.entry))
+        bits = interval(args.entry,args.entry)
         result = Shrine(game,args.seed,bits,args.horizon).search(args.profiles)
     else:
         if args.command=='video':

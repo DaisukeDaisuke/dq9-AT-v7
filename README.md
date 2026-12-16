@@ -39,7 +39,7 @@ python dq9.py "$ROM" infer ../observations.json --seed 0x32741 --lower 0
 
 `floor_end` は以上の前提での必要最小番号。`pairs` は緩和した説明例 [種ID, 種抽選番号 B]。実際に読んだ番号との断定ではない。`--stop` まで説明が見つからない場合は pairs=null、少なくとも stop+1。真値が窓内にあるという前提は使わない。種を取り違えたままではこの下限は使えない。
 
-## 有限窓から操作比較まで
+## 有限窓の同定と既知ATの出生検算
 
 ```sh
 python dq9.py "$ROM" infer ../observations.json --seed 0x32741 --plan ../plan.json
@@ -56,7 +56,7 @@ python dq9.py "$ROM" spawn 34 --seed 1 --profiles '[{"ms":[33],"ticks":2}]'
 
 fields は episode と同数。単位は全て抽選数の閉区間。gap は前区間の末尾から進入まで（明示的な load 分を除く）。before は進入から最初に必要な group 抽選の**前**、between は必要な種抽選から次の必要な group の**前**、after は最後に必要な種抽選から判定点まで。未観測出生、移動・採取、待機中の失敗等を含めて上限をとる。枠が一つもなければ before/between/after の代わりに total を使う。独立に動き得る間隔とした外側の候補で、相関した不可能な組も残る。`"trace":true` は区間ごとに (Y, tail, end) を出し、現在 A=end の各要素から Z=A−Y、最後に必要な B=A−tail を戻せる。
 
-to_shrine は最終判定点から D04M02 操作開始までの総消費幅。これを省けば窓の計算のみ。spawn は D04M02 開始候補を直接渡す単独検算。profiles は**同じ操作**で成立を要求する更新列。ms は周期、ticks は移動tick、clock は入口時計。horizon は最大更新数。wait_up_down は [入力なし,上,下] のゲーム更新数で、以後は離す。各操作・時計について初めて生成に成功するまでの抽選を数え、通常敵なら打切り。matched は全時計に共通で通る進入候補数。最多を優先し同数なら最悪時計を最小化。同じ候補全てに通らない操作は、確定した手順ではない。
+to_shrine は最終判定点から D04M02 操作開始までの総消費幅。通常の infer はこの値を設定しても操作探索を行わない。spawn は D04M02 の既知開始ATを一つ渡す単独検算。残りは旧 `legacy_spawn_study:true` の比較条件。profiles は**同じ操作**で成立を要求する更新列。ms は周期、ticks は移動tick、clock は入口時計。horizon は最大更新数。wait_up_down は [入力なし,上,下] のゲーム更新数で、以後は離す。各操作・時計について初めて生成に成功するまでの抽選を数え、通常敵なら打切り。matched は全時計に共通で通る進入候補数。最多を優先し同数なら最悪時計を最小化。同じ候補全てに通らない操作は、確定した手順ではない。
 
 [進捗・数理・出典](docs/progress.md) / [未解決事項と検証条件](docs/remaining.md)
 
@@ -121,7 +121,7 @@ python burst.py "$ROM" ../observations.json ../detections.jsonl ../model.json --
 
 検証値は [開発記録](docs/progress.md)、制約と未解決事項は [やり残し](docs/remaining.md) を参照。
 
-## Q12移動と1倍速再生
+## 旧Q12移動と1倍速ファイル再生（現行の分離入力は下記）
 
 ```sh
 python live.py "$ROM" ../capture.mp4 ../bank.npz ../model.json --seed 0x32741 --hz 15 >../replay.json
@@ -149,9 +149,9 @@ python controls.py "$ROM" ../replay.json --seed 0x32741 --gap 1 3 \
 
 `recommended` は**全親に共通**する場合に限る。`conditional_groups` は親候補を後で絞れた場合用の操作表（その親で探索した中の最短最悪時刻）。`subset_input` は最大支持の比較専用。いずれも [待ち,上,下] を1〜2組並べた更新数で、最後は解放。`--short` は1組の6721通りのみ。既定は短い解放後の再入力も含む15361通り。未解決の親を捨てて判断しないこと。各入口で別々の操作を許せば成功できる場合も、消費差を知る手段がなければ同じ操作にはまとめられない。
 
-## 時計の組合せを固定列に限定しない
+## 旧実験：時計の全順序と入力受付の感度比較
 
-model.json の直下で `profiles` の代わりに `"all_33_34":[0,1]` を指定できる。これは**ほこら内の初回出生だけ**で、2tick固定・時計0・他消費なし、入力受付遅れを0と1更新の両方としたときに、各更新の真のmsが33または34である全順序を調べる指定。併せて `"policy":true` を置くと、live.py、burst.py から直接 controls.py と同じ親別操作表を出す。比較に使った代表時計の列も出力する。最大支持部分が128入口以下なら `subset_witness` に非圧縮再計算で確認した初回の [B,raw]・更新・最悪時間を残す。
+model.json の直下で `profiles` の代わりに `"all_33_34":[0,1]` を指定できる。これは**ほこら内の初回出生だけ**で、2tick固定・時計0・他消費なし、入力受付遅れを0と1更新の両方としたときに、各更新の真のmsが33または34である全順序を調べる指定。旧実験を再生する場合に限り、`"legacy_spawn_study":true` と `"policy":true` を明示すると、live.py、burst.py から直接 controls.py と同じ親別操作表を出す。比較に使った代表時計の列も出力する。最大支持部分が128入口以下なら `subset_witness` に非圧縮再計算で確認した初回の [B,raw]・更新・最悪時間を残す。
 
 ```sh
 python controls.py "$ROM" ../history-a.json --alternate ../history-b.json \
@@ -199,3 +199,5 @@ Dパッドの既知の手渡し状態を別途検査するための任意設定:
 現在の `engine_stream.py` は `purpose: identify_at` を返し、操作探索は呼ばない。 `at_result.at_s` は動画内の判定点。`candidates` は有限窓・位置／時計／境界の仮説に依存する。`identified_at` はそのモデル内で一意の場合だけで、`assurance` は `finite_conditional`。 `possible_interval` を前提に依存しない下限と混同しない。D04M02までの消費差が不明なら、現在ATが1件でも `identified_shrine_entry` は空。
 
 知りたい状態のATと起点が判明した後に、単一ATを `dq9.py ... spawn` へ入力して検査できる。開発記録中の全候補共通操作の比較やwarm_shrineは旧実験であって、同定の成功条件ではない。
+
+映像の部分色補助は `--pigment --corroborate`。通常のAT推論は、全体ROMテンプレートだけでは同じ種を十分に支持しない `appearance_path=pigment_only` を必須観測から除く。除いた件数は各マップの `provisional_omitted`。明示的な比較用 `allow_provisional:true` を指定しない限り、色だけを根拠に枝を落とさない。 `--stable-marker` は初回／再捕捉のマーカーを2標本で確認する試験、 `walk.marker_clock` は時刻区間で物理軌跡と観測セルの共通偏りを測る診断であり、枝は削らない。 `enemy_geometry:false` は敵の位置を使わない情報量比較専用。

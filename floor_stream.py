@@ -66,6 +66,9 @@ class Floor:
         a['last']=row['t']
         if not a['fresh']:return
         h=[x for x in row['hits'] if x.get('seen',0)>=self.minimum and x['score']>=self.score]
+        accepted=[x for x in h if x.get('appearance_path')!='pigment_only']
+        a['provisional_omitted']=a.get('provisional_omitted',0)+len(h)-len(accepted)
+        h=accepted
         if h:
             a['frames'].append([x.get('options',[x['species']]) for x in h])
 

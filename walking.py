@@ -64,6 +64,41 @@ def mismatch(route, grid, markers, origin, start):
     return worst
 
 
+def marker_clock_score(route, grid, origin, crossings, scale, bias_limit=3, jitter_s=.067, pixel_slack=2):
+    """Diagnostic only: use the same pixel bias through one physical path.
+
+    A crossing is bracketed by two video timestamps, not a game update
+    observed at a precise instant. Allow an explicit render/PTS jitter and
+    choose any ordered poses in those windows. A gross marker jump should
+    show as a residual, not delete the path or assign a new collision.
+    """
+    from player.movement import q
+    from bisect import bisect_left
+    if scale<=0 or bias_limit<0 or jitter_s<0 or pixel_slack<0:
+        raise ValueError('invalid marker clock calibration')
+    points=[tuple(q(raw,scale) for raw in origin['raw'][::2])]
+    points.extend((q(p.x,scale),q(p.z,scale)) for p in route)
+    offsets=[(x,z) for x in range(-bias_limit,bias_limit+1)
+                   for z in range(-bias_limit,bias_limit+1)]
+    bad=[0]*len(offsets)
+
+    def possible(t,cell):
+        lo=bisect_left(grid,t-jitter_s)-1
+        hi=bisect_right(grid,t+jitter_s)-1
+        return [(i,cell[0]-points[i+1][0],cell[1]-points[i+1][1]) for i in range(lo,hi+1)]
+
+    for start,end,old,new in crossings:
+        if start>end:raise ValueError('reversed marker interval')
+        enter,leave=possible(start,old),possible(end,new)
+        for i,(x,z) in enumerate(offsets):
+            first=next((j for j,dx,dz in enter if abs(dx-x)<=pixel_slack and abs(dz-z)<=pixel_slack),None)
+            if first is None or not any(j>=first and abs(dx-x)<=pixel_slack and abs(dz-z)<=pixel_slack
+                                        for j,dx,dz in leave):
+                bad[i]+=1
+    least=min(bad)
+    return [p for p,b in zip(offsets,bad) if b==least],least
+
+
 def initialize(assets,key,params):
     origins=[e for e in assets.entries[key] if e['source']==params['source']]
     if len(origins)!=1:

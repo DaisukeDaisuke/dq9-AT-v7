@@ -64,7 +64,19 @@ def mask(values):
     return int.from_bytes(np.packbits(values, bitorder="little").tobytes(), "little")
 
 
+_BYTE_POSITIONS=tuple(tuple(j for j in range(8) if value>>j&1) for value in range(256))
+
+
 def members(bits):
+    if bits<0:raise ValueError('expected unsigned bitset')
+    size=bits.bit_length()
+    if size>=256 and bits.bit_count()>=128:
+        # Avoid a large integer negation/XOR for each retained AT in dense
+        # cohorts. Byte order agrees with the native engine's rank masks.
+        for i,value in enumerate(bits.to_bytes((size+7)//8,'little')):
+            for j in _BYTE_POSITIONS[value]:
+                yield 8*i+j
+        return
     while bits:
         b = bits & -bits
         yield b.bit_length()-1

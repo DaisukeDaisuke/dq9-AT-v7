@@ -65,3 +65,52 @@ class TestIdentification(TestCase):
         self.assertEqual(at_summary(field,{'end':41.667},[1,1])['identified_shrine_entry'],74)
         field['backward']['at']=[48,73]
         self.assertIsNone(at_summary(field,{'end':41.667})['identified_at'])
+
+    def test_provisional_color_alone_not_mandatory(self):
+        from engine_stream import observations
+        r=dict(t=2,map=dict(xz=[]),hits=[dict(track=1,species=78,xywh=[0,0,10,20],
+             score=.72,seen=4,appearance_path='pigment_only'),
+             dict(track=2,species=79,xywh=[10,0,10,20],score=.87,seen=5,appearance_path='template')])
+        spec=dict(cut=2,min_start=0)
+        segment=dict(key='F05',rows=[r])
+        answer=observations(segment,spec,3)
+        self.assertEqual(answer['provisional_omitted'],1)
+        self.assertEqual(answer['episodes'][0]['samples'][0]['boxes'],[[79]])
+        self.assertEqual(observations(segment,dict(spec,allow_provisional=True),3)['provisional_omitted'],0)
+
+    def test_marker_clock_one_pixel_bias_across_history(self):
+        from walking import marker_clock_score
+        from player.movement import State
+        from resources import Q
+        path=[State(i*Q,0,0,0) for i in range(1,4)]
+        origin=dict(raw=(0,0,0))
+        grid=[1,2,3]
+        events=[(0,1,[1,0],[2,0]),(1,2,[2,0],[3,0]),(2,3,[3,0],[4,0])]
+        self.assertEqual(marker_clock_score(path,grid,origin,events,4096,2,0,0), ([(1,0)],0))
+        events[-1]=(2,3,[3,0],[9,0])
+        self.assertEqual(marker_clock_score(path,grid,origin,events,4096,2,0,0), ([(1,0)],1))
+
+    def test_bitset_rank_order(self):
+        from constraints import members
+        rng=np.random.default_rng(73)
+        for maximum,n in [(99,11),(999,70),(10000,500),(30000,1500)]:
+            values=sorted(int(i) for i in rng.choice(maximum,n,replace=False))
+            self.assertEqual(list(members(sum(1<<i for i in values))),values)
+
+    def test_reverse_fields_from_raw_masks_keeps_entry_relation(self):
+        a=dict(trace=[dict(partition=['a'],Y=3,Z_raw=1<<20,path_index=1),
+                      dict(partition=['a'],Y=2,Z_raw=1<<21,path_index=2)])
+        b=dict(trace=[dict(partition=['a'],Y=5,Z_raw=1<<25,path_index=3)])
+        cfg=dict(cut=2,end=2,later=dict(no_new=[0,0]))
+        out=reverse_fields([a,b],[cfg,dict(cfg,gap=[1,2])],None)
+        self.assertEqual(out[0]['backward']['entry'],[20,21])
+        self.assertEqual(out[1]['backward']['at'],[30])
+
+
+    def test_floor_does_not_raise_bounds_from_color_only(self):
+        from floor_stream import Floor
+        f=Floor(None,1,{'score_min':.65},40)
+        a=dict(fresh=True,frames=[])
+        f.observe(a,dict(t=1,hits=[dict(species=78,seen=3,score=.73,appearance_path='pigment_only')]))
+        self.assertEqual(a['frames'],[])
+        self.assertEqual(a['provisional_omitted'],1)

@@ -126,7 +126,7 @@ class Reference:
 
 
 class MapReader:
-    def __init__(self,assets,rom,allowed=None):
+    def __init__(self,assets,rom,allowed=None,stable_marker=False):
         self.assets=assets
         self.rom=rom
         self.font=load_font(rom)
@@ -138,6 +138,8 @@ class MapReader:
         self.last_change=None
         self.old_map=None
         self.world_direction=None
+        self.stable_marker=stable_marker
+        self.tentative=None
         self.blank=False
         self.stable=0
         self.cached_title=None
@@ -254,6 +256,7 @@ class MapReader:
             self.anchor=None
             self.last_change=None
             self.world_direction=None
+            self.tentative=None
         if change:
             self.old_map=self.previous and self.previous['key']
             self.stable=0
@@ -263,14 +266,35 @@ class MapReader:
         for j in jewels:
             px,pz=j['pixel']
             j['world']=[px+x-cfg['origin'][0],pz+z-cfg['origin'][1]]
-        max_delta=(t-self.anchor[0])*9*cfg['scale']/4096+3 if self.anchor else None
+        if self.stable_marker and self.anchor and t-self.anchor[0]>.35:
+            # Long ambiguous section: don't let a stale anchor exclude all
+            # new readings. Reacquire rather than asserting a warp or motion.
+            self.anchor=None
+            self.last_change=None
+            self.world_direction=None
+            self.tentative=None
+        prior=self.anchor or self.tentative
+        max_delta=(t-prior[0])*9*cfg['scale']/4096+3 if prior else None
         def rank(j):
-            d=hypot(*(a-b for a,b in zip(j['world'],self.anchor[1]))) if self.anchor else 0
+            d=hypot(*(a-b for a,b in zip(j['world'],prior[1]))) if prior else 0
             return .55*j['chroma']+6*d-.09*j['strength']
         qualified=[j for j in jewels if j['chroma']<=41 and
-                   (max_delta is None or hypot(*(a-b for a,b in zip(j['world'],self.anchor[1])))<=max_delta)]
+                   (max_delta is None or hypot(*(a-b for a,b in zip(j['world'],prior[1])))<=max_delta)]
         qualified.sort(key=rank)
         hero=qualified if len(qualified)<=1 else [j for j in qualified if rank(j)<rank(qualified[0])+9]
+        tentative=()
+        if self.stable_marker and self.anchor is None:
+            if len(hero)==1 and self.tentative and 0<t-self.tentative[0]<=.25:
+                # The two samples agree within the same physical bound.
+                self.tentative=None
+            elif len(hero)==1:
+                tentative=hero
+                self.tentative=(t,hero[0]['world'])
+                hero=[]
+            else:
+                self.tentative=None
+                tentative=hero
+                hero=[]
         markers=[]
         for j in hero:
             cells=[int(round(n)) for n in j['world']]
@@ -300,6 +324,8 @@ class MapReader:
                   previous=self.old_map,
                   transition=None if not change or self.old_map is None else self.neighbor(self.old_map,key))
         info['alias_predecessor']=backward
+        if tentative:
+            info['tentative_hero']=[q['pixel'] for q in tentative]
         self.previous=info
         return info
 

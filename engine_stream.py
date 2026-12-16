@@ -11,7 +11,8 @@ from pathlib import Path
 import sys
 import time
 
-from burst import analyze, make_sweep
+from burst import analyze, make_sweep, EntryWindowError, InsufficientObservationError
+from rolling import UnsupportedFieldModel
 from controls import reverse
 from constraints import members, spread
 from resources import Game
@@ -42,7 +43,7 @@ def reverse_fields(results,fields,pickup):
         for row in r.get('trace',[]):
             key=join(row['partition'])
             y=row['Y']
-            bits=int(row['Z_hex'],16)
+            bits=row['Z_raw'] if 'Z_raw' in row else int(row['Z_hex'],16)
             if need is not None:
                 d=0
                 if pickup:
@@ -80,9 +81,14 @@ def observations(segment,spec,strict):
     samples=[]
     eligible=[]
     tracks={}
+    provisional=0
     for row in rows:
         if row['t']>cut:break
         h=[x for x in row['hits'] if x.get('seen',0)>=strict]
+        if not spec.get('allow_provisional',False):
+            clean=[x for x in h if x.get('appearance_path')!='pigment_only']
+            provisional+=len(h)-len(clean)
+            h=clean
         h=[x for x in h if x['score']>=spec.get('score_min',0.) and
            (not spec.get('only_strong') or x.get('confidence')=='strong')]
         eligible.append((row,h))
@@ -99,7 +105,8 @@ def observations(segment,spec,strict):
                         confidence=[x['score'] for x in h])
             samples.append(sample)
     e=dict(map=key,samples=samples)
-    return dict(kind='stream_proposals',start=spec['min_start'],last=cut,episodes=[e])
+    return dict(kind='stream_proposals',start=spec['min_start'],last=cut,episodes=[e],
+                provisional_omitted=provisional)
 
 
 def fit(spec,segment,next_first):
@@ -117,6 +124,7 @@ def fit(spec,segment,next_first):
     if min(params['starts'])>=end:raise ValueError('segment too short')
     params['later']={'no_new':[0,0]}
     params['trace']=True
+    params['trace_raw']=True
     params['pose_trace']=[round(onset+(end-onset)*i/8,6) for i in range(1,9)]
     params['backend']='native'
     if params.get('walk') and params['walk'].get('source')=='previous':
@@ -177,9 +185,17 @@ class Stream:
         if not observe['episodes'][0]['samples']:
             r=dict(map=segment['key'],status='no accepted enemy observations')
         else:
-            r=analyze(self.game,observe,segment['rows'],field,self.seed,entry,self.assets,
-                      self.config.get('shared',[]),support,self.pickup)
+            try:
+                r=analyze(self.game,observe,segment['rows'],field,self.seed,entry,self.assets,
+                          self.config.get('shared',[]),support,self.pickup)
+            except EntryWindowError as error:
+                r=dict(map=segment['key'],status='entry window insufficient',detail=str(error))
+            except InsufficientObservationError as error:
+                r=dict(map=segment['key'],status='insufficient player observations',detail=str(error))
+            except UnsupportedFieldModel as error:
+                r=dict(map=segment['key'],status='unsupported field model',detail=str(error))
         r.update(entry_window_s=observed_entry,exit_window_s=observed_exit,
+                 provisional_omitted=observe['provisional_omitted'],
                  ready_after_s=time.perf_counter()-self.start)
         print(json.dumps({'event':'field','map':r['map'],'support':r.get('A_count'),
                           'exit_window_s':observed_exit,
@@ -246,16 +262,18 @@ class Stream:
 
     def result(self):
         self.close(None)
-        if not self.future:return dict(status='missing configured fields')
+        if not self.future:
+            return dict(event='decision',purpose='identify_at',status='missing configured fields')
         fields,entry=self.future.result()
         report=dict(event='decision',purpose='identify_at',fields=fields,seed=self.seed,source='stream_proposals')
         if self.gap_failure:
             report['status']='unverified connection between modeled maps'
             report['gap']=self.gap_failure
+        elif fields and not entry:
+            report['status']=fields[-1].get('status','no support in conditional model')
+            report['blocked_at']=fields[-1]['map']
         elif len(self.history)!=len(self.model) or len(fields)!=len(self.model):
             report['status']='missing covered field'
-        elif not entry:
-            report['status']='no support in conditional model'
         else:
             reverse_fields(fields,self.history,self.pickup)
             report['at_result']=at_summary(fields[-1],self.history[-1],self.config.get('to_shrine'))
@@ -263,6 +281,10 @@ class Stream:
             for r in fields:
                 r.pop('trace',None)
                 r.pop('pose_paths',None)
+        else:
+            for r in fields:
+                for node in r.get('trace',()):
+                    if 'Z_raw' in node:node['Z_hex']=hex(node.pop('Z_raw'))
         report['decision_after_s']=time.perf_counter()-self.start
         return report
 

@@ -254,9 +254,13 @@ class RomMatcher:
         if not boxes:
             return []
         idx, scores, details = self.compare(image,boxes,allowed)
+        plain=scores.copy() if candidates else None
         corroborated=set()
         for j,box in enumerate(boxes):
-            if box not in base:scores[:,j]-=.025 if box not in novel else .015
+            if box not in base:
+                offset=.025 if box not in novel else .015
+                scores[:,j]-=offset
+                if plain is not None:plain[:,j]-=offset
             if box in candidates:
                 c=candidates[box]
                 ids=self.species[idx]==c['species']
@@ -294,6 +298,7 @@ class RomMatcher:
                     boxes.extend(b for b,keep in zip(extra,take) if keep)
                     base.update(b for b,keep in zip(extra,take) if keep)
                     scores = np.hstack([scores,more[:,take]-.04])
+                    if plain is not None:plain=np.hstack([plain,more[:,take]-.04])
         hits = []
         for j in np.argsort(-scores.max(axis=0)):
             i = idx[scores[:,j].argmax()]
@@ -317,6 +322,11 @@ class RomMatcher:
                 hits.append(dict(species=sid if score-other>.04 else None,score=round(score,4),
                                  xywh=[x,y,w,h],foot=[x+w//2,y+h],view=self.keys[i],
                                  options=variants,native_proposal=boxes[j] in base or boxes[j] in novel or boxes[j] in candidates,
+                                 appearance_path=('pigment_only' if plain is not None and boxes[j] in candidates and
+                                     (plain[self.species[idx]==sid,j].max(initial=-1)<thresh or
+                                      plain[self.species[idx]==sid,j].max(initial=-1)-
+                                      plain[self.species[idx]!=sid,j].max(initial=-1)<=.04)
+                                     else 'template'),
                                  rom_dual=boxes[j] in corroborated and candidates[boxes[j]]['species']==sid,
                                  pigment_core=bool(candidates.get(boxes[j],{}).get('core') and
                                                    candidates[boxes[j]]['species']==sid)))

@@ -74,7 +74,7 @@ class Pipeline:
         report=dict(fields=fields,shared=self.spec.get('shared',[]),seed=self.seed)
         if not entry:
             report['status']='no support under these hypotheses'
-        elif 'to_shrine' in self.spec:
+        elif self.spec.get('legacy_spawn_study') is True and 'to_shrine' in self.spec:
             report['spawn']=decide(self.game,self.seed,self.spec,entry,self.assets)
         report['decision_s']=time.perf_counter()-self.epoch
         return report
