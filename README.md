@@ -174,3 +174,20 @@ alternate は同じ映像・同じ末尾・同じ起点の別シナリオの結�
 - visit は次に処理する再訪回数（初回の次が1）、next_site は次の走査index（0なら時計待ち）、elapsed_s は先頭の field の前の共有時計秒。初回完了後から再訪59まで対応。進行は実効msを float32 秒に変換して加え、60秒に達したら0に戻す。100枠の走査は1更新に1枠ずつ、抽選は生成の後・敵移動の前。残量を独立な0/2で選ばない。
 - 全ての field で cut=end、later.no_new=[0,0] が必要。2番目以降では `"gap_calls":[]` のように境界で採取更新に渡る実効ms列を明示する。gap はこの列が生じさせる消費を**除く**範囲。最後の判定後だけは `to_shrine` が全消費込みの範囲。初回位置、位相、採取状況が不明なら固定値を実測値とみなさず、別々に試したシナリオの結果を合わせる。多数の仮説を1本の実走履歴と混同しない。
 - 下限の幾何条件では `"by_species":{"10":3.5},"travel_slack":1` のように個別の速度上限と区間ごとの移動余裕（世界単位）を calibration へ追加できる。速度・位置の上限が正しいときにのみ、同一個体では移動不能だったことを下限に使う。
+
+## 分離した映像認識とClang DAG
+
+```sh
+CXX=clang++ cmake -S native -B ../build-v7 -DCMAKE_BUILD_TYPE=Release
+cmake --build ../build-v7
+export DQ9_FIELD_LIB="$PWD/../build-v7/libdq9v7.so"
+
+python -m vision.stream "$ROM" ../clip.mkv ../bank.npz --seconds 45 --hz 15 --pace \
+  | python engine_stream.py "$ROM" ../model.json --seed 0x32741 > ../live-result.jsonl
+```
+
+`vision.stream` は各画面を256×192へ整えてから、ROMフォント照合、ROM地図との位置合わせ、移動方向、敵候補を時刻付きJSONLで出す。ひとつの映像標本に `t`、`map`（候補地図、位置候補 `xz`、直近のマーカー変化の時刻幅）、`arrow`、`hits`。誤検出があり得るので地図・敵・不在を当然の事実としない。任意の `--clock` は表示変化の時刻候補、ゲームの正解時計ではない。映像からの出力を保存して、同じJSONLからエンジンのみ再実行できる。
+
+`engine_stream.py` では対象の各 field に `map` と `entry_offsets`（初見PTSに対する入口仮説の秒補正の配列）を指定。既存のfield設定のうち入口・終了PTSは観測の区間から作る。地図間の読み数の `gap` は別途与える。 `max_transition_seconds` は指定した場合の未観測区間の上限、`close_on_missing` は明示したときだけ欠測を終端候補とする。離れた別マップから誤って親を継がない。C++はMKVや映像用の画面配置を入力にしない。別の入力方式は未実装。
+
+`terrain` と `actor_ground` は検証したマップの静的地表だけ。 `hero_node` は `l1`（対象フラグ成立側）／`adjacent`（通常の隣接更新側）の感度試験。 `party_lags_ms` は過去の主人公位置を同行者へ代入する**近似**。4人パーティの位置は計測できる場合に各更新で渡す方が正確で、ない場合は単独の結果を4人プレイの結論にしない。 `floor_stream.py` は同じJSONLを使う別の緩和下限。明示的な `fresh_first`、`fresh_links`、`confirmed_loads` を与えて、確認していない新規進入や容器数を増やさない。

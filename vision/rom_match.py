@@ -22,6 +22,52 @@ def level(image):
     return cv2.LUT(image,np.clip(np.rint(lut),0,255).astype(np.uint8)[None])
 
 
+def command_overlay(bgr):
+    """Recognize the native field command feather, not a capture layout.
+
+    It stays in the same place on the lower DS framebuffer independently
+    of the map, playback source, scroll, or whether an arrow is present.
+    Do not veto the region when the HUD is hidden.
+    """
+    zone=bgr[11:37,212:246]
+    patch=zone.astype(np.int16)
+    b,g,r=cv2.split(patch)
+    white=((g>=171)&(b>=194)&(r>=143)&(b-r<95)).astype(np.uint8)
+    _,_,stats,_=cv2.connectedComponentsWithStats(white)
+    if not any(8<=w<=23 and 5<=h<=18 and 24<=n<=110
+               for x,y,w,h,n in stats[1:]):
+        return None
+    if ((b>130)&(b-r>52)&(b-g>17)).sum()<6:
+        return None
+    return (214,14,243,35)
+
+
+def overlaps_overlay(box,hud):
+    if hud is None:return False
+    u,v,r,b=hud
+    x,y,w,h=box
+    inter=max(0,min(x+w,r)-max(x,u))*max(0,min(y+h,b)-max(y,v))
+    return inter>=.20*w*h and x+w*.5>=u-2 and y+h*.5<=b+7
+
+
+def continuous_background(image,box):
+    """Abstain when left/right surroundings reproduce most of this box."""
+    x,y,w,h=box
+    border=max(4,w//2)
+    if y<2 or x-border<2 or x+w+border>254:return False
+    crop=image[y:y+h,x:x+w].astype(np.float32)
+    center=np.median(crop,axis=1)
+    u=np.linspace(0.,1.,w,dtype=np.float32).reshape(1,w,1)
+    sides=[]
+    for a,b in ((x-border,x),(x+w,x+w+border)):
+        profile=np.median(image[y-2:y+h+2,a:b],axis=1)
+        samples=[profile[i:i+h] for i in range(5)]
+        sides.append(min(samples,key=lambda v:np.abs(v-center).mean()))
+    fill=sides[0][:,None]*(1-u)+sides[1][:,None]*u
+    significance=(np.max(np.abs(crop-fill),axis=2)>43).mean()
+    return significance<.13
+
+
 def proposals(bgr):
     # DS outlines survive where broad floor shadows and drifting fog do not.
     diff = cv2.absdiff(bgr, cv2.GaussianBlur(bgr, (5,5), 1.1))
@@ -47,7 +93,12 @@ def expanded(image):
     b,g,r=cv2.split(image)
     # Tiny salient parts can seed a box even when foliage connects the
     # silhouette to the background, or the body is partly clipped.
-    planes=(cv2.subtract(b,g),cv2.subtract(r,g),cv2.subtract(g,r))
+    # A dark saturated green body can be left connected to brightly lit
+    # grass in a pure opponent channel. This is a proposal, not a label.
+    lum=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
+    vegetation=cv2.subtract(g,r)
+    dark=np.where(lum<104,vegetation,0).astype(np.uint8)
+    planes=(cv2.subtract(b,g),cv2.subtract(r,g),vegetation,dark)
     for plane in planes:
         for limit in (21,45,70):
             mask=(plane>limit).astype(np.uint8)
@@ -184,15 +235,19 @@ class RomMatcher:
         score = np.where((contour<.7)&(texture<.35),0,np.minimum(score,1.))
         return idx, score, (contour,texture,hue,penalty)
 
-    def locate(self, image, allowed=None, seeds=(), extra=False, weak=None):
+    def locate(self, image, allowed=None, seeds=(), extra=False, weak=None, pigment=()):
         if image.shape != (192,256,3):
             raise ValueError('expected one DS screen, 256x192 BGR')
         if allowed is not None and not set(self.species).intersection(allowed):
             return []
+        extra_proposals=extra
         original=list(proposals(image))
         added=list(expanded(image)) if extra else []
         base=set(original)
         boxes = list(dict.fromkeys([*original,*added,*seeds]))
+        candidates={p['xywh']:p for p in pigment}
+        hud=command_overlay(image)
+        boxes=[b for b in dict.fromkeys([*boxes,*candidates]) if not overlaps_overlay(b,hud)]
         novel=set(added)-base
         thresh=self.threshold if weak is None else weak
         if not boxes:
@@ -200,12 +255,24 @@ class RomMatcher:
         idx, scores, _ = self.compare(image,boxes,allowed)
         for j,box in enumerate(boxes):
             if box not in base:scores[:,j]-=.025 if box not in novel else .015
+            if box in candidates:
+                c=candidates[box]
+                ids=self.species[idx]==c['species']
+                # Pigment is support, not replacement truth. Can't promote
+                # a candidate without a compatible full-model response.
+                good=(scores[:,j]>.37)&ids
+                scores[good,j]+=.25*max(0.,c['score']-.58)
+                if c.get('core'):
+                    # Only a dominant ROM-rendered pigment that accounts
+                    # for most of the mask. A hard upper bound ensures the
+                    # track still needs a separate repeat before use.
+                    scores[ids,j]=np.maximum(scores[ids,j],.61+.35*(c['score']-.925))
         # Global re-levelling can distort the colour of the party. Use it only
         # to recover small, low-colour candidates. Still compare ALL rivals.
         if self.small_gray[idx].any():
             enhanced = level(image)
             if enhanced is not image:
-                extra = list(dict.fromkeys(proposals(enhanced)))
+                extra = [b for b in dict.fromkeys(proposals(enhanced)) if not overlaps_overlay(b,hud)]
                 if extra:
                     _,more,_ = self.compare(enhanced,extra,allowed)
                     take = self.small_gray[idx[more.argmax(axis=0)]]
@@ -220,6 +287,8 @@ class RomMatcher:
                 break
             sid = int(self.species[i])
             x,y,w,h = boxes[j]
+            if extra_proposals and continuous_background(image,boxes[j]):
+                continue
             other = scores[self.species[idx]!=sid,j].max(initial=-1)
             for hit in hits:
                 u,v,a,b = hit['xywh']
@@ -232,5 +301,7 @@ class RomMatcher:
                 variants=sorted(set(int(v) for v in self.species[idx][scores[:,j]>=max(thresh-.01,score-.055)]))
                 hits.append(dict(species=sid if score-other>.04 else None,score=round(score,4),
                                  xywh=[x,y,w,h],foot=[x+w//2,y+h],view=self.keys[i],
-                                 options=variants,native_proposal=boxes[j] in base or boxes[j] in novel))
+                                 options=variants,native_proposal=boxes[j] in base or boxes[j] in novel or boxes[j] in candidates,
+                                 pigment_core=bool(candidates.get(boxes[j],{}).get('core') and
+                                                   candidates[boxes[j]]['species']==sid)))
         return hits

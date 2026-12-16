@@ -104,3 +104,20 @@ class AnchoredTitles(Titles):
                     x,y=positions[j]
                     name,(_,keys)=items[i]
                     yield score,name,keys,x,y
+
+
+def main():
+    import argparse
+    cli=argparse.ArgumentParser(description='Dump the map-title font dynamically from a local ROM.')
+    cli.add_argument('rom',type=Path)
+    cli.add_argument('out',type=Path)
+    a=cli.parse_args()
+    # Do not ship the extracted glyph artwork together with the program.
+    font=load_font(a.rom)
+    with a.out.open('x',encoding='utf8') as out:
+        json.dump({name:[''.join(str(i) for i in row) for row in m]
+                   for name,m in font.items()},out,ensure_ascii=False)
+
+
+if __name__=='__main__':
+    main()

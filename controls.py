@@ -190,6 +190,7 @@ def main():
     clocks.add_argument('--all-33-34',type=int,nargs='+',metavar='INPUT_DELAY')
     cli.add_argument('--horizon',type=int,default=110)
     cli.add_argument('--short',action='store_true')
+    cli.add_argument('--terrain',action='store_true')
     cli.add_argument('--alternate',type=Path,action='append',default=[])
     args=cli.parse_args()
     start=time.perf_counter()
@@ -213,13 +214,13 @@ def main():
     if not tail:
         raise ValueError('empty parent set')
     parents=reduce(or_,(1<<n for n in tail),0)
-    model=Shrine(Game(args.rom),args.seed,spread(parents,*args.gap),args.horizon)
+    model=Shrine(Game(args.rom),args.seed,spread(parents,*args.gap),args.horizon,terrain=args.terrain)
     profiles=(args.profiles if args.profiles is not None else
               gate_profiles(model.horizon,args.all_33_34,birth=model.delay))
     report=select(model,parents,args.gap,profiles,scripts() if args.short else pulses())
     if args.all_33_34 is not None:
         report['all_33_34']=args.all_33_34
-    report.update(wall_s=time.perf_counter()-start)
+    report.update(wall_s=time.perf_counter()-start,terrain=args.terrain)
     print(json.dumps(report))
 
 

@@ -139,6 +139,7 @@ class MapReader:
         self.stable=0
         self.cached_title=None
         self.cached_band=None
+        self.aliases=()
 
     def reference(self,image):
         if image not in self.refs:
@@ -211,8 +212,15 @@ class MapReader:
                 if len(set(nearby))==1:
                     peers=[row for row in peers if row[1]==nearby[0]]
             if len(peers)>1:
-                return dict(key=None,choices=[r[1] for r in peers],title=title and title['title'],xz=[])
+                self.aliases=tuple(r[1] for r in peers)
+                return dict(key=None,choices=list(self.aliases),title=title and title['title'],xz=[])
             score,key,x,z,ref,cfg=peers[0]
+        predecessors=[a for a in self.aliases if a==key or self.neighbor(a,key)]
+        if len(predecessors)==1:
+            backward=predecessors[0]
+        else:
+            backward=None
+        self.aliases=()
         change=self.previous is None or key!=self.previous['key']
         if change or self.blank:
             self.anchor=None
@@ -263,6 +271,7 @@ class MapReader:
                   last_pixel_change=self.last_change,world_direction=self.world_direction,stable=self.stable,
                   previous=self.old_map,
                   transition=None if not change or self.old_map is None else self.neighbor(self.old_map,key))
+        info['alias_predecessor']=backward
         self.previous=info
         return info
 

@@ -11,47 +11,7 @@ from rom.rom_assets import Assets
 from vision.rom_match import RomMatcher
 
 
-def screens(frame):
-    h, w = frame.shape[:2]
-    if w*384 == h*256:
-        image = cv2.resize(frame, (256,384), interpolation=cv2.INTER_AREA)
-        return image[:192], image[192:]
-    if w*9 == h*16:
-        frame = frame[:round(w*3/8)]
-    elif w*3 != h*8:
-        raise ValueError("expected side-by-side, 16:9 stream or stacked DS screens")
-    image = cv2.resize(frame, (512,192), interpolation=cv2.INTER_AREA)
-    return image[:, :256], image[:, 256:]
-
-
-def frames(path, start, seconds, sample):
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened() or start < 0 or sample <= 0 or seconds <= 0:
-        raise ValueError("check video, start, duration and sample rate")
-    try:
-        if start and not cap.set(cv2.CAP_PROP_POS_MSEC, start*1000):
-            raise ValueError('cannot seek')
-        last, due = -1, start
-        while cap.grab():
-            t = cap.get(cv2.CAP_PROP_POS_MSEC)/1000
-            if not math.isfinite(t) or t <= last:
-                raise ValueError('missing/nonmonotone PTS; remux input with real timestamps')
-            last = t
-            if t >= start + seconds:
-                break
-            # Some MKV timebases round decoded 60Hz PTS to milliseconds.
-            # An update at 0.033 must not be dropped for a 0.033333 target.
-            # Tolerance is smaller than half of any supported sample period.
-            eps=min(.00075,.20/sample)
-            if t+eps < due:
-                continue
-            ok, frame = cap.retrieve()
-            if not ok:
-                raise ValueError('decode failure')
-            yield t, *screens(frame)
-            due = start+(math.floor((t-start+eps)*sample)+1)/sample
-    finally:
-        cap.release()
+from vision.video_input import frames, screens
 
 
 class Maps:

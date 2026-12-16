@@ -53,6 +53,7 @@ class TestField(TestCase):
     def test_single_adjacent_draw(self):
         op=fixture()
         f=object.__new__(Field)
+        f.terrain=None
         f.geo,f.op,f.group=op.geo,op,{7:op.groups[0]}
         f.bearing=lambda a,b:0
         a=actor()
@@ -65,6 +66,7 @@ class TestField(TestCase):
 
     def test_slot_order(self):
         f=object.__new__(Field)
+        f.terrain=None
         states=[]
         def update(a,p,t,occupied,y,bits):
             states.append((a.slot,occupied))

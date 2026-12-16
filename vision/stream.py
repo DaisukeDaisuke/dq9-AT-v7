@@ -10,7 +10,7 @@ import time
 import cv2 as cv
 import numpy as np
 
-from observe import frames
+from vision.video_input import Cadence, frames
 from resources import Game
 from rom.rom_assets import Assets
 from vision.maps import MapReader,arrow
@@ -37,6 +37,7 @@ class Tracker:
         self.active=[]
         self.key=None
         self.counter=0
+        self.frame=-1
         self.min_frames=min_frames
         self.weak,self.strong=weak,strong
 
@@ -46,7 +47,8 @@ class Tracker:
         pg=cv.cvtColor(previous,cv.COLOR_BGR2GRAY)
         g=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
         for a in self.active:
-            if a['count']<2 or t-a['t']>.17 or a['high']<self.strong:continue
+            if (a['count']<2 or a['frame']!=self.frame or t-a['t']>.17
+                    or a['high']<self.strong):continue
             x,y,w,h=a['xywh']
             if min(w,h)<7:continue
             # Only propose in a narrow rectangle around a trusted track.
@@ -66,6 +68,7 @@ class Tracker:
         return seeds
 
     def push(self,key,t,hits):
+        self.frame+=1
         if key!=self.key:
             self.active=[]
             self.key=key
@@ -78,7 +81,7 @@ class Tracker:
             if i in seen_i or j in used_j:continue
             seen_i.add(i);used_j.add(j)
             a=self.active[i];h=hits[j]
-            a.update(t=t,foot=h['foot'],xywh=h['xywh'],count=a['count']+1,
+            a.update(t=t,frame=self.frame,foot=h['foot'],xywh=h['xywh'],count=a['count']+1,
                      high=max(a['high'],h['score']),
                      independent=a['independent']+int(h.get('native_proposal',True)))
             observed[j]=a
@@ -87,7 +90,7 @@ class Tracker:
             sid=h['species']
             if not isinstance(sid,int) or not h.get('native_proposal',True):continue
             self.counter+=1
-            a=dict(id=self.counter,xywh=h['xywh'],foot=h['foot'],t=t,species=[sid],
+            a=dict(id=self.counter,xywh=h['xywh'],foot=h['foot'],t=t,frame=self.frame,species=[sid],
                    count=1,independent=1,high=h['score'])
             self.active.append(a);observed[j]=a
         stable=[]
@@ -98,34 +101,39 @@ class Tracker:
             # opt out instead of claiming all tracking is ground truth.
             high=(h['score']>=max(.77,self.strong+.10) and h.get('native_proposal',True))
             regular=(a['count']>=self.min_frames and a['independent']>=2 and a['high']>=max(.68,self.strong))
-            if not high and not regular:continue
+            # Repeated dominant pigment can be reported as provisional
+            # even if partial foreground degrades the whole-model score.
+            colored=(a['count']>=self.min_frames+1 and a['high']>=.61)
+            if not high and not regular and not (colored and h.get('pigment_core')):continue
             stable.append(dict(h,track=a['id'],seen=a['count'],options=a['species'],
                                confidence='strong' if h['score']>=self.strong else 'follow'))
         return stable
 
 
 def observation(game,assets,path,bank,start,seconds,hz,maps=None,min_frames=3,pace=False,
-                threshold=.65,raw=False,clock=False,wide=False):
+                threshold=.65,raw=False,clock=False,wide=False,pigment=False):
     reader=MapReader(assets,game.path,maps)
     tracker=Tracker(min_frames,strong=threshold)
     # Read original bytes only; never download/fetch a trained model.
     with np.load(bank,allow_pickle=False) as data:
         available=set(int(k.split('_')[0]) for k in data['views'])
-        matcher=RomMatcher({k:data[k] for k in ('views','bounds','bgra')},threshold)
+        rombank={k:data[k] for k in ('views','bounds','bgra')}
+        matcher=RomMatcher(rombank,threshold)
+        if pigment:
+            from vision.palette import Matcher
+            painter=Matcher(rombank)
     allowed={}
     epoch=time.perf_counter()
     timing=RenderClock()
     evidence=[]
     previous=None
-    due=start
+    cadence=Cadence(start,hz)
     for t,top,bottom in frames(path,start,seconds,max(60,hz) if clock else hz):
         if clock:
             v=timing.sample(t,bottom)
             if v is not None:
                 evidence.append(dict(t=v.t,change=round(v.magnitude,4),coverage=round(v.coverage,5),dark=v.dark))
-        if t+.00075<due:
-            continue
-        due=start+(math.floor((t-start+.00075)*hz)+1)/hz
+        if not cadence.take(t):continue
         if pace:
             wait=epoch+t-start-time.perf_counter()
             if wait>0:time.sleep(wait)
@@ -142,7 +150,9 @@ def observation(game,assets,path,bank,start,seconds,hz,maps=None,min_frames=3,pa
                     allowed[key]=set()
             screen=allowed[key]
             if screen and screen<=available:
-                hits=matcher.locate(bottom,screen,tracker.seeds(key,t,previous,bottom),wide,.56 if wide else None)
+                color=painter.scan(bottom,screen,.80)[:22] if pigment else ()
+                hits=matcher.locate(bottom,screen,tracker.seeds(key,t,previous,bottom),wide,
+                                    .56 if wide else None,color)
                 scanned=True
         stable=tracker.push(key,t,hits)
         previous=bottom
@@ -163,6 +173,7 @@ def main():
     cli.add_argument('--pace',action='store_true')
     cli.add_argument('--clock',action='store_true')
     cli.add_argument('--wide',action='store_true')
+    cli.add_argument('--pigment',action='store_true')
     cli.add_argument('--threshold',type=float,default=.65)
     cli.add_argument('--min-frames',type=int,default=3)
     a=cli.parse_args()
@@ -172,7 +183,7 @@ def main():
     g=Game(a.rom);assets=Assets(g.path)
     counts=Counter()
     for row in observation(g,assets,a.capture,a.bank,a.start,a.seconds,a.hz,a.maps,
-                           a.min_frames,a.pace,a.threshold,a.raw,a.clock,a.wide):
+                           a.min_frames,a.pace,a.threshold,a.raw,a.clock,a.wide,a.pigment):
         print(json.dumps(row,separators=(',',':')),flush=True)
         counts['rows']+=1;counts['scanned']+=row['scanned']
         counts['accepted']+=len(row['hits'])

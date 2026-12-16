@@ -16,11 +16,15 @@ def scripts():
 
 
 class Shrine:
-    def __init__(self, game, seed, entries, horizon=110, assets=None):
+    def __init__(self, game, seed, entries, horizon=110, assets=None, terrain=False):
         assets = assets or Assets(game.path)
         start, = (e for e in assets.entries['D04M02'] if e['source']=='D04M01')
         x, self.y, z = start['raw']
         self.initial = (x, z, start['facing'], 0)
+        self.terrain=None
+        if terrain:
+            from rom.terrain import load_terrain
+            self.terrain=load_terrain(game.path,'D04M02')
         self.motion = Motion(assets)
         self.up, self.down = assets.dpad[:2]
         self.geo = Geometry(game.graph('D04M02'), assets)
@@ -45,9 +49,9 @@ class Shrine:
         return s.x, s.z, s.yaw, s.speed
 
     @lru_cache(50000)
-    def choices(self, state):
+    def choices(self, state, y=None):
         x, z, yaw, _ = state
-        f, options = self.geo.options((x, self.y, z), yaw)
+        f, options = self.geo.options((x, self.y if y is None else y, z), yaw)
         return int(f), tuple(point is not None for j, point in options)
 
     @lru_cache(256)
@@ -58,10 +62,21 @@ class Shrine:
             for length,key in zip(script[j:j+3],(None,self.up,self.down)):
                 keys.extend([key]*min(length,self.horizon-len(keys)))
         gates=[]
+        y=self.y
         for i in range(self.horizon):
             state=self.move(state,keys[i] if i<len(keys) else None,ticks[i%len(ticks)])
-            gates.append(self.choices(state))
+            if self.terrain:
+                y=self.floor(state,y)
+                if y is None:break
+            gates.append(self.choices(state,y if self.terrain else None))
         return tuple(gates)
+
+    @lru_cache(50000)
+    def floor(self,state,height):
+        x,z,_,_=state
+        y=self.terrain.ground((x,height,z))
+        if y is None or self.terrain.near_wall(x,y,z):return None
+        return y
 
     @lru_cache(32)
     def times(self,ms,clock):
@@ -151,13 +166,17 @@ class Shrine:
             keys.extend([None]*wait+[self.up]*up+[self.down]*down)
         state, active, hits = self.initial, {0: self.entries}, 0
         events, worst = [], 0
+        y=self.y
         for i in range(self.horizon):
             key=keys[i] if i<len(keys) else None
             state=self.move(state,key,ticks[i%len(ticks)])
+            if self.terrain:
+                y=self.floor(state,y)
+                if y is None:break
             clock += ms[i % len(ms)]
             if clock < 1000:
                 continue
-            f, passed = self.choices(state)
+            f, passed = self.choices(state,y if self.terrain else None)
             if not passed:
                 continue
             nxt = {}

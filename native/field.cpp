@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
-#include <functional>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -68,11 +67,25 @@ I separ(Vec a,Vec b){
 }
 struct Node {Vec p; I attr, flags, begin, end;};
 struct Group {I id, tod, attr, delay;};
+// ROM caps local choices at 16 node entries / 6 encounter groups.
+template<class T,size_t N> struct Bounded {
+    T item[N];
+    I n=0;
+    I size()const{return n;}
+    bool empty()const{return !n;}
+    T* begin(){return item;}
+    T* end(){return item+n;}
+    const T* begin()const{return item;}
+    const T* end()const{return item+n;}
+    const T& operator[](I i)const{return item[i];}
+    T& operator[](I i){return item[i];}
+    void push_back(T a){if(n==I(N))throw std::length_error("ROM table limit");item[n++]=a;}
+};
 struct Rule {I level,mode,low;};
 struct Region {double x0,x1,z0,z1;};
 struct Box {I begin,end, region_begin,region_end;};
 struct Frame {I begin,end;};
-struct Step {Vec p;I yaw,truth,eff,ticks,extra,begin,end;};
+struct Step {Vec p;I yaw,truth,eff,ticks,extra,begin,end,home,party_begin,party_end;};
 struct MaskDef {I group,species,level,mode,low;};
 struct Actor {
     Vec pos, birth_pos, goal;
@@ -170,9 +183,12 @@ struct Native {
     std::map<I,std::vector<std::pair<Rule,std::vector<U>>>> behavior;
     std::map<std::tuple<I,I,I>,std::vector<U>> masks;
     std::vector<uint16_t> raw;
+    using Face=std::array<Vec,3>;
+    std::map<std::pair<I,I>,std::vector<Face>> surfaces;
     I words{},near{};
     const Box* boxes{};
     const Frame* frames{};
+    const Vec* party{};
     const Region* regions{};
     const I* ids{};
     I tod{},ticks{},now{},clock{};
@@ -214,8 +230,8 @@ struct Native {
         }
         return best;
     }
-    std::vector<I> groups_for(I a)const{
-        std::vector<I> all,out;
+    Bounded<I,6> groups_for(I a)const{
+        Bounded<I,6> all,out;
         for(I i=0;i<I(groups.size());++i){
             const auto& g=groups[i];
             if((g.tod==0 && !tod)||(g.tod==1 && tod))continue;
@@ -233,7 +249,7 @@ struct Native {
         if(!created)it->second.combine(b);
     }
     template<class Call>
-    void generate(Key key,const Bits& bits,I yaw,I eff,Call&& yield){
+    void generate(Key key,const Bits& bits,const Step& step,Call&& yield){
         const I n=I(key.actors.size());
         int crowd=0;
         for(const auto& a:key.actors){
@@ -244,20 +260,20 @@ struct Native {
         if(key.wait<1000 || n>=12 || crowd>=3){
             yield(key,bits);return;
         }
-        I held=home();auto h=nodes[held];
-        std::vector<I> free;
+        I held=step.home<0?home():step.home;auto h=nodes[held];
+        Bounded<I,16> free;
         for(I j=h.begin;j<h.end;++j)if(!occupied(key.actors,edges[j]))free.push_back(edges[j]);
         if(h.begin!=h.end && dist(h.p,p)>5*Q && !occupied(key.actors,held) &&
            std::find(free.begin(),free.end(),held)==free.end())free.push_back(held);
         if(free.empty()){yield(key,bits);return;}
         I high=0,winner=-1;
-        auto [si,co]=trig(yaw);
+        auto [si,co]=trig(step.yaw);
         for(I j:free){
             I s=(dot({si,0,co},norm(nodes[j].p-p))+2048)>>12;
             if(s>high){high=s;winner=j;}
         }
         bool fallback=winner<0;
-        if(!fallback){free[0]=winner;while(free.size()>1)free.pop_back();}
+        if(!fallback){free[0]=winner;free.n=1;}
         key.y+=fallback;
         for(I i=0;i<I(free.size());++i){
             Bits part=fallback?bits.guard(rngmask(0,free.size(),i),key.y):bits;
@@ -273,7 +289,10 @@ struct Native {
                         overlap=true;
                 }
             }
-            if((node.flags&2) || !dest || dist(*dest,p)<14336 || overlap){
+            bool near_party=dest && dist(*dest,p)<14336;
+            for(I t=step.party_begin;dest && !near_party && t<step.party_end;++t)
+                near_party=dist(*dest,party[t])<14336;
+            if((node.flags&2) || !dest || near_party || overlap){
                 yield(key,part);continue;
             }
             auto allowed=groups_for(node.attr);
@@ -288,10 +307,11 @@ struct Native {
                     ++b.y;b.wait=0;
                     Actor a{};
                     a.pos=a.birth_pos=*dest;
+                    if(!surfaces.empty())a.pos.h=height(a.pos);
                     a.birth_node=a.node=j;
                     a.group=g.id; a.draw=b.y;a.born=clock;
-                    a.entered=now-eff;a.previous=-1;
-                    a.yaw=a.aim=bearing(a.pos,p);
+                    a.entered=now-step.eff;a.previous=-1;
+                    a.yaw=a.aim=bearing(a.birth_pos,p);
                     I slot=0;
                     auto pos=b.actors.begin();
                     while(pos!=b.actors.end() && pos->slot==slot){++pos;++slot;}
@@ -307,6 +327,32 @@ struct Native {
         a.blocked=blocked;a.goal={};
         return a;
     }
+    void add_face(Face face){
+        I x0=std::min({face[0].x,face[1].x,face[2].x})>>14;
+        I x1=std::max({face[0].x,face[1].x,face[2].x})>>14;
+        I z0=std::min({face[0].z,face[1].z,face[2].z})>>14;
+        I z1=std::max({face[0].z,face[1].z,face[2].z})>>14;
+        for(I x=x0;x<=x1;++x)for(I z=z0;z<=z1;++z)surfaces[{x,z}].push_back(face);
+    }
+    static int64_t cross(I a,I b,I c,I d){return int64_t(a)*d-int64_t(b)*c;}
+    I height(Vec p)const {
+        auto it=surfaces.find({p.x>>14,p.z>>14});
+        if(it==surfaces.end())return p.h;
+        I best=INT32_MIN;
+        for(const auto& face:it->second){
+            auto [a,b,c]=face;
+            Vec u=b-a,v=c-a,d=p-a;
+            int64_t det=cross(u.x,u.z,v.x,v.z);
+            if(!det)continue;
+            int64_t wb=cross(d.x,d.z,v.x,v.z),wc=cross(u.x,u.z,d.x,d.z);
+            if(det<0){wb=-wb;wc=-wc;det=-det;}
+            if(wb<0||wc<0||wb+wc>det)continue;
+            int64_t share=u.h*wb+v.h*wc+det/2;
+            I y=a.h+I(share/det)-(share<0 && share%det!=0)+0x199;
+            if(p.h-10*Q<=y && y<=p.h+Q)best=std::max(y,best);
+        }
+        return best==INT32_MIN?p.h:best;
+    }
     Actor move(Actor a)const {
         if(!a.speed && a.aim==a.yaw)return a;
         I lim=(a.state==4?151:808)*ticks;
@@ -314,6 +360,7 @@ struct Native {
         I len=mul(a.speed,Q-divq(std::abs(diff(a.yaw,a.aim)),Pi))*ticks;
         auto [s,c]=trig(a.yaw);
         a.pos=advance(a.pos,{s,0,c},len);
+        if(a.speed && !surfaces.empty())a.pos.h=height(a.pos);
         return a;
     }
     bool discover(const Actor& a,I mode)const{
@@ -327,7 +374,7 @@ struct Native {
     }
     template<class Taken,class Call>
     void walk(Actor a,I level,const Taken& occupied,I y,const Bits& bits,Call&& yield){
-        std::vector<I> targets;
+        Bounded<I,16> targets;
         bool draw=false;
         if(a.previous>=4 && a.previous<=6){
             I best=-1,nearest=INT32_MAX;
@@ -335,10 +382,10 @@ struct Native {
                 I d=dist(a.pos,nodes[j].p);
                 if(d<nearest){best=j;nearest=d;}
             }
-            targets={best};
+            targets.push_back(best);
         } else if(!a.ready){
             if(occupied(a.node)){yield(a,y,bits);return;}
-            targets={a.node};
+            targets.push_back(a.node);
         } else {
             I attr=0;for(auto g:groups)if(g.id==a.group)attr=g.attr;
             const auto& node=nodes[a.node];
@@ -427,7 +474,9 @@ struct Native {
         };
         I previous=dest.y;
         update(src.actors[index],occupied,dest.y,bits,[&](Actor b,I y,const Bits& allowed){
-            bool keep=separ(b.pos,p)<=25*Q;
+            bool keep=separ(b.pos,p)<=25*Q || b.state==8 || b.state==9;
+            for(I i=step.party_begin;!keep && i<step.party_end;++i)
+                keep=separ(b.pos,party[i])<=25*Q;
             if(keep)dest.actors.push_back(b);
             dest.y=y;
             slots(next,src,dest,allowed,index+1,step);
@@ -469,7 +518,7 @@ struct Native {
             Front next;
             for(const auto& [key,bits]:live){
                 Key prior=key;prior.wait+=u.truth;
-                generate(std::move(prior),bits,u.yaw,u.eff,[&](Key k,const Bits& b){
+                generate(std::move(prior),bits,u,[&](Key k,const Bits& b){
                     k.y+=u.extra;
                     if(k.y+12>=I(raw.size())-entry_words*64)
                         throw std::range_error("draw tape too short");
@@ -486,15 +535,17 @@ struct Native {
 
 using namespace dq;
 extern "C" {
+I v7_abi() noexcept {return 4;}
 void* v7_field(const Node* nodes,I nn,const I* adj,I na,const Group* groups,I ng,
                 const I* sine,const I* atan,const uint16_t* raw,I nr,
-                const MaskDef* defs,I nd,const U* masks,I near) noexcept {
+                const MaskDef* defs,I nd,const U* masks,I near,const Vec* faces,I nf) noexcept {
     try {
         auto* f=new Native;
         try{
             f->nodes.assign(nodes,nodes+nn);f->edges.assign(adj,adj+na);f->groups.assign(groups,groups+ng);
             f->sine.assign(sine,sine+8192);f->atan.assign(atan,atan+129);f->raw.assign(raw,raw+nr);
             f->near=near;f->words=(nr+63)/64;
+            for(I i=0;i<nf;++i)f->add_face({faces[3*i],faces[3*i+1],faces[3*i+2]});
             for(I i=0;i<nd;++i){
                 const MaskDef& m=defs[i];
                 const U* at=masks+size_t(i)*f->words;
@@ -509,11 +560,11 @@ void* v7_field(const Node* nodes,I nn,const I* adj,I na,const Group* groups,I ng
 void v7_release(void* f) noexcept {delete static_cast<Native*>(f);}
 using Callback=void(*)(I,I,const Actor*,I,const U*,I,I);
 I v7_solve(void* f,const Step* steps,I n,I tod,const Frame* frames,
-           const Box* boxes,const Region* regions,const I* ids,const U* entry,
+           const Box* boxes,const Region* regions,const I* ids,const Vec* party,const U* entry,
            I ew,Callback emit,I* stats) noexcept {
     try{
         Native& state=*static_cast<Native*>(f);
-        state.tod=tod;state.frames=frames;state.boxes=boxes;state.regions=regions;state.ids=ids;
+        state.tod=tod;state.frames=frames;state.boxes=boxes;state.regions=regions;state.ids=ids;state.party=party;
         for(const auto& [k,b]:state.solve(steps,n,entry,ew))
             emit(k.wait,k.y,k.actors.begin(),k.actors.size(),b.data.data(),b.start,b.data.size());
         stats[0]=state.work;stats[1]=state.peak;

@@ -105,4 +105,5 @@ class Sweep:
 
 def effective(updates,spec):
     period=spec.get('effective_ms')
-    return tuple(period[i%len(period)] if period else u[0] for i,u in enumerate(updates))
+    return tuple(u[5] if len(u)>5 else period[i%len(period)] if period else u[0]
+                 for i,u in enumerate(updates))

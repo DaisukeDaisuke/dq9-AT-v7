@@ -19,7 +19,7 @@ V=layout('Vec',('x',I),('h',I),('z',I))
 N=layout('Node',('p',V),*((n,I) for n in ('attr','flags','begin','end')))
 G=layout('Group',*((n,I) for n in ('id','tod','attr','delay')))
 D=layout('MaskDef',*((n,I) for n in ('group','species','level','mode','low')))
-T=layout('Step',('p',V),*((n,I) for n in ('yaw','truth','eff','ticks','extra','begin','end')))
+T=layout('Step',('p',V),*((n,I) for n in ('yaw','truth','eff','ticks','extra','begin','end','home','party_begin','party_end')))
 R=layout('Region',*((n,c_double) for n in ('x0','x1','z0','z1')))
 B=layout('Box',*((n,I) for n in ('begin','end','region_begin','region_end')))
 F=layout('Frame',('begin',I),('end',I))
@@ -34,13 +34,15 @@ def loader():
     if not library or not Path(library).is_file():
         raise RuntimeError('build native/ first; set DQ9_FIELD_LIB to the shared library')
     lib=CDLL(library)
+    if not hasattr(lib,"v7_abi") or lib.v7_abi()!=4:
+        raise RuntimeError("rebuild native field library (expected ABI 4)")
     lib.v7_field.argtypes=(POINTER(N),I,POINTER(I),I,POINTER(G),I,POINTER(I),
-                           POINTER(I),POINTER(c_uint16),I,POINTER(D),I,POINTER(U),I)
+                           POINTER(I),POINTER(c_uint16),I,POINTER(D),I,POINTER(U),I,POINTER(V),I)
     lib.v7_field.restype=c_void_p
     lib.v7_release.argtypes=(c_void_p,)
     lib.v7_release.restype=None
     lib.v7_solve.argtypes=(c_void_p,POINTER(T),I,I,POINTER(F),POINTER(B),POINTER(R),
-                          POINTER(I),POINTER(U),I,Cb,POINTER(I))
+                          POINTER(I),POINTER(V),POINTER(U),I,Cb,POINTER(I))
     lib.v7_solve.restype=I
     return lib
 
@@ -88,12 +90,13 @@ class NativeField:
         atan=np.ascontiguousarray(f.motion.atan,dtype=np.int32)
         if sine.size!=8192 or atan.size<129:
             raise ValueError('invalid ROM trig tables')
+        faces=[V(*p) for face in f.terrain.faces for p in face] if f.terrain else []
         self.handle=self.lib.v7_field(
             array(N,nodes),len(nodes),array(I,edges),len(edges),array(G,groups),len(groups),
             sine.ctypes.data_as(POINTER(I)),atan.ctypes.data_as(POINTER(I)),
             opening.raw.ctypes.data_as(POINTER(c_uint16)),len(opening.raw),
             array(D,defs),len(defs),(U*(words*len(defs))).from_buffer_copy(b''.join(masks)),
-            f.near)
+            f.near,array(V,faces),len(faces)//3)
         if not self.handle:
             raise RuntimeError('C++ engine allocation failed')
 
@@ -106,7 +109,7 @@ class NativeField:
             raise ValueError('too many updates')
         if not self.op.entries:
             return {}
-        st,fs,bs,rs,ids=[],[],[],[],[]
+        st,fs,bs,rs,ids,party=[],[],[],[],[],[]
         for i,step in enumerate(updates):
             dt,p,yaw,obs=step[:4]
             first=len(fs)
@@ -120,8 +123,15 @@ class NativeField:
                     bs.append(B(a,len(ids),r,len(rs)))
                 fs.append(F(begin,len(bs)))
             ticks=step[4] if len(step)>4 else self.ticks if isinstance(self.ticks,int) else self.ticks[i%len(self.ticks)]
-            eff=dt if self.effective is None else self.effective[i%len(self.effective)]
-            st.append(T(V(*p),yaw,dt,eff,ticks,(extra or {}).get(str(i+1),0),first,len(fs)))
+            eff=step[5] if len(step)>5 else dt if self.effective is None else self.effective[i%len(self.effective)]
+            home=step[6] if len(step)>6 else -1
+            if not -1<=home<len(self.op.geo.nodes) or not 0<=eff<=1000:
+                raise ValueError('invalid working node or effective clock')
+            base=len(party)
+            if len(step)>7:
+                if len(step[7])>3:raise ValueError('unsupported party size')
+                party.extend(V(*p) for p in step[7])
+            st.append(T(V(*p),yaw,dt,eff,ticks,(extra or {}).get(str(i+1),0),first,len(fs),home,base,len(party)))
         words=(self.op.entries.bit_length()+63)//64
         bits=(U*words).from_buffer_copy(bytes_for(self.op.entries,words))
         result={}
@@ -143,7 +153,7 @@ class NativeField:
                 callback_errors.append(e)
         stats=(I*2)()
         if self.lib.v7_solve(self.handle,array(T,st),len(st),tod,
-                             array(F,fs),array(B,bs),array(R,rs),array(I,ids),
+                             array(F,fs),array(B,bs),array(R,rs),array(I,ids),array(V,party),
                              bits,words,receive,stats):
             raise RuntimeError('C++ engine failed')
         if callback_errors:

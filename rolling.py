@@ -14,6 +14,7 @@ from resources import Q
 from rom.rom_assets import nitro
 
 
+@lru_cache(4)
 def behaviours(path):
     rom=Path(path).read_bytes()
     data=rom[slice(*nitro(rom)['data/prm/fld_mons_data.bin'])]
@@ -62,6 +63,10 @@ class Field:
         self.geo=opening.geo
         self.motion=Motion(assets)
         self.spec=spec
+        self.terrain=None
+        if spec.get('actor_ground',False):
+            from rom.terrain import load_terrain
+            self.terrain=load_terrain(game.path,key)
         self.ticks=spec.get('ticks',2)
         self.effective=spec.get('effective_ms')
         if self.effective is not None and (not self.effective or
@@ -99,8 +104,13 @@ class Field:
         old=actors[:-1]
         slot=min(set(range(12))-{a.slot for a in old})
         b=actors[-1]
+        q=b.point
+        if self.terrain:
+            y=self.terrain.ground(q)
+            if y is not None:q=(q[0],y,q[2])
+        # At birth the heading uses the selected point, before altitude snap.
         heading=self.bearing(b.point,p)
-        a=Actor(b,slot,b.node,b.point,heading,heading,0,-1,start,0)
+        a=Actor(b,slot,b.node,q,heading,heading,0,-1,start,0)
         i=sum(v.slot<slot for v in old)
         return old[:i]+(a,)+old[i:]
 
@@ -123,7 +133,11 @@ class Field:
             return a
         yaw,dx,dz=self.motion.travel(a.yaw,a.aim,a.speed,151 if a.state==4 else 808,ticks)
         x,h,z=a.point
-        return a._replace(point=(x+dx,h,z+dz),yaw=yaw)
+        position=x+dx,h,z+dz
+        if self.terrain and a.speed:
+            y=self.terrain.ground(position)
+            if y is not None:position=(x+dx,y,z+dz)
+        return a._replace(point=position,yaw=yaw)
 
     def idle(self,a,t,blocked=False):
         return a._replace(state=1,previous=a.state,entered=t,detect=t,
@@ -212,7 +226,7 @@ class Field:
         for (b,d),ok in outcomes.items():
             yield b,d,ok
 
-    def slots(self,actors,p,t,y,bits):
+    def slots(self,actors,p,t,y,bits,party=()):
         partial=[((),y,bits)]
         for i,a in enumerate(actors):
             nxt=[]
@@ -221,7 +235,8 @@ class Field:
                 occupied=rest|{v.node for v in done}
                 for b,j,v in self.update(a,p,t,occupied,d,ok):
                     # Despawn now; a later slot must not see the old node.
-                    visible=max(abs(x-z) for x,z in zip(b.point,p))<=25*Q
+                    visible=b.state in (8,9) or any(
+                        max(abs(x-z) for x,z in zip(b.point,q))<=25*Q for q in (p,*party))
                     nxt.append((done+(b,) if visible else done,j,v))
             partial=nxt
         return partial
@@ -235,20 +250,24 @@ class Field:
             dt,p,yaw,observations=step[:4]
             self.peak=max(self.peak,len(frontier))
             self.work+=len(frontier)
-            effective=dt if self.effective is None else self.effective[(index-1)%len(self.effective)]
+            effective=(step[5] if len(step)>5 else dt if self.effective is None else
+                       self.effective[(index-1)%len(self.effective)])
+            if not 0<=effective<=1000:raise ValueError('unsupported effective clock')
             clock+=dt
             t+=effective
             self.step_ticks=(step[4] if len(step)>4 else self.ticks if isinstance(self.ticks,int)
                              else self.ticks[(index-1)%len(self.ticks)])
+            party=step[7] if len(step)>7 else ()
             dest={}
             for (wait,actors,y),bits in frontier.items():
-                for (w,born,d),support in self.op.successors(p,yaw,tod,clock,wait+dt,actors,y,bits):
+                for (w,born,d),support in self.op.successors(p,yaw,tod,clock,wait+dt,actors,y,bits,
+                                                             step[6] if len(step)>6 else None,party):
                     cohort=self.insert(born,p,t-effective)
                     if extra:
                         d+=extra.get(str(index),0)
                     if d+12>=len(self.op.raw)-self.op.entries.bit_length():
                         raise ValueError("draw tape too short")
-                    for after,j,b in self.slots(cohort,p,t,d,support):
+                    for after,j,b in self.slots(cohort,p,t,d,support,party):
                         for boxes in observations:
                             b=self.op.explain(after,b,boxes)
                             if not b:

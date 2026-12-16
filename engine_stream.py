@@ -78,14 +78,25 @@ def observations(segment,spec,strict):
     key=segment['key']
     cut=spec['cut']
     samples=[]
+    eligible=[]
+    tracks={}
     for row in rows:
         if row['t']>cut:break
-        h=row['hits']
-        if strict:
-            h=[x for x in h if x['seen']>=strict]
+        h=[x for x in row['hits'] if x.get('seen',0)>=strict]
+        h=[x for x in h if x['score']>=spec.get('score_min',0.) and
+           (not spec.get('only_strong') or x.get('confidence')=='strong')]
+        eligible.append((row,h))
+        for hit in h:
+            k=hit['track']
+            if k not in tracks or tracks[k][0]<hit['score']:
+                tracks[k]=hit['score'],row['t']
+    for row,h in eligible:
+        if spec.get('peaks_only'):
+            h=[x for x in h if tracks[x['track']][1]==row['t']]
         if h:
             sample=dict(t=row['t'],boxes=[x.get('options',[x['species']]) for x in h],
-                        xywh=[x['xywh'] for x in h],xz=row['map']['xz'])
+                        xywh=[x['xywh'] for x in h],xz=row['map']['xz'],
+                        confidence=[x['score'] for x in h])
             samples.append(sample)
     e=dict(map=key,samples=samples)
     return dict(kind='stream_proposals',start=spec['min_start'],last=cut,episodes=[e])
@@ -126,10 +137,11 @@ class Stream:
         self.prior_t=None
         self.origin=None
         self.future=None
-        self.failed=False
+        self.gap_failure=None
         self.pickup=make_sweep(game,config,seed)
         self.start=time.perf_counter()
         self.max_age=config.get('blank_seconds',.3)
+        self.max_gap=config.get('max_transition_seconds')
         self.n_min=config.get('confirm',3)
         self.strict=config.get('track_samples',3)
 
@@ -161,7 +173,15 @@ class Stream:
         previous_index=len(self.history)
         if previous_index>=len(self.model):return
         field=self.model[previous_index]
-        if a['key']!=field['map']:return
+        if a['key']!=field['map']:
+            if previous_index>0:
+                self.gap_failure=dict(expected=field['map'],seen=a['key'],first=a['first'])
+            return
+        if previous_index>0 and self.max_gap is not None:
+            distance=a['first']-self.history[-1]['cut']
+            if distance>self.max_gap:
+                self.gap_failure=dict(expected=field['map'],unobserved_s=distance)
+                return
         settings,enter,exit=fit(field,a,t)
         self.history.append(settings)
         self.future=self.pool.submit(self.extend,self.future,a,settings,enter,exit)
@@ -195,14 +215,17 @@ class Stream:
             if self.active and self.config.get('close_on_missing') and t-self.active['last']>=self.max_age:
                 self.close(t)
         self.prior_t=t
-        return len(self.history)>=len(self.model)
+        return bool(self.gap_failure) or len(self.history)>=len(self.model)
 
     def result(self):
         self.close(None)
         if not self.future:return dict(status='missing configured fields')
         fields,entry=self.future.result()
         report=dict(event='decision',fields=fields,seed=self.seed,source='stream_proposals')
-        if len(self.history)!=len(self.model) or len(fields)!=len(self.model):
+        if self.gap_failure:
+            report['status']='unverified connection between modeled maps'
+            report['gap']=self.gap_failure
+        elif len(self.history)!=len(self.model) or len(fields)!=len(self.model):
             report['status']='missing covered field'
         elif not entry:
             report['status']='no support in conditional model'
@@ -227,9 +250,18 @@ def main():
     config=json.loads(args.config.read_text(encoding='utf8'))
     g=Game(args.rom)
     a=Assets(g.path)
-    for key in dict.fromkeys(f['map'] for f in config['fields']):
+    for field in config['fields']:
+        key=field['map']
         g.graph(key)
         g.groups(key)
+        if field.get('actor_ground') or field.get('terrain'):
+            from rom.terrain import load_terrain
+            load_terrain(g.path,key)
+    if any(f.get('moving') for f in config['fields']):
+        from rolling import behaviours
+        behaviours(g.path)
+        from native_field import loader
+        loader()
     with ThreadPoolExecutor(max_workers=1) as pool:
         stream=Stream(g,a,config,args.seed,pool)
         for line in sys.stdin:

@@ -61,14 +61,14 @@ class Opening:
             before += w
         return out
 
-    def successors(self, p, yaw, tod, elapsed, wait, actors, y, support):
+    def successors(self, p, yaw, tod, elapsed, wait, actors, y, support, home=None, party=()):
         """Yield dag edges; group and species draws stay on the same Z bits."""
         if wait < 1000 or len(actors)>=12 or sum(
                 abs(x-p[0])<=15*Q and abs(z-p[2])<=15*Q and -Q//2<=h-p[1]<=3*Q//2
                 for _,(x,h,z) in ((a.node,a.point) for a in actors))>=3:
             yield (wait,actors,y),support
             return
-        f,choices = self.geo.options(p,yaw,{a.node for a in actors})
+        f,choices = self.geo.options(p,yaw,{a.node for a in actors},home,party)
         if not choices:
             yield (wait,actors,y),support
             return
@@ -123,7 +123,9 @@ class Opening:
             elapsed += dt
             dest = {}
             for (wait,actors,y),bits in frontier.items():
-                for key,b in self.successors(p,yaw,tod,elapsed,wait+dt,actors,y,bits):
+                for key,b in self.successors(p,yaw,tod,elapsed,wait+dt,actors,y,bits,
+                                             step[6] if len(step)>6 else None,
+                                             step[7] if len(step)>7 else ()):
                     # Known pickup update is after generation, before actor updates.
                     if extra:
                         key = key[0],key[1],key[2]+extra.get(str(index),0)
@@ -146,7 +148,7 @@ class Trail:
 
     Profiles are finite approximations, not an exhaustive inverse of motion.
     """
-    def __init__(self, episode, log, spec, assets=None):
+    def __init__(self, episode, log, spec, assets=None, terrain=None):
         start = min(spec['starts'])
         end = spec['cut']
         pts = []
@@ -154,13 +156,14 @@ class Trail:
         self.signals=[]
         self.rendered=[]
         self.walk=spec.get('walk')
+        self.terrain=terrain
         self.rejected=0
         if self.walk:
             from walking import initialize
             self.motion,self.origin=initialize(assets,episode['map'],self.walk)
         for row in log:
             m = row['map']
-            if self.spec.get('render_clock') and start-.051<=row['t']<=end+.07:
+            if spec.get('render_clock') and start-.051<=row['t']<=end+.07:
                 self.rendered.extend(q for q in row.get('render',()) if start-.05<=q['t']<=end)
             if start<=row['t']<=end and m and m['key']==episode['map'] and row.get('arrow'):
                 self.signals.append((row['t'],row['arrow']['direction']))
@@ -243,6 +246,7 @@ class Trail:
                         self.rejected+=len(s['tod'])
                         continue
                 updates=[]
+                altitude=self.origin['raw'][1] if self.walk and self.terrain else h
                 for i,step in enumerate(dt):
                     if self.walk:
                         p=(path[i].x,h,path[i].z)
@@ -250,15 +254,30 @@ class Trail:
                     else:
                         p=(round(x[i])+dx,h,round(z[i])+dz)
                         heading=int(yaw[i])+angle
+                    if self.terrain:
+                        y=self.terrain.ground((p[0],altitude,p[2]))
+                        if y is None:
+                            updates=[]
+                            break
+                        altitude=y
+                        p=(p[0],y,p[2])
                     views=[]
                     for sample in ix[i]:
                         boxes=[]
                         for k,species in enumerate(sample['boxes']):
                             rectangle=sample['xywh'][k]
-                            region=world(rectangle,[[[p[0],p[0]],[p[2],p[2]]]],s['camera'])
+                            calibration=s['camera']
+                            if s.get('score_slack') and 'confidence' in sample:
+                                score=sample['confidence'][k]
+                                residual=s['score_slack']*max(0.,.90-score)
+                                calibration=dict(calibration,error=calibration['error']+residual)
+                            region=world(rectangle,[[[p[0],p[0]],[p[2],p[2]]]],calibration)
                             boxes.append((species,region))
                         views.append(boxes)
                     updates.append((step,p,heading,views,tick[i]) if tick else (step,p,heading,views))
+                if not updates:
+                    self.rejected+=len(s['tod'])
+                    continue
                 for tod in s['tod']:
                     yield (start,cycle,dx,dz,angle,h,tod),updates
 
@@ -345,12 +364,17 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
         if entries is not None and 'gap_calls' not in spec:
             raise ValueError('list inter-field effective-ms calls explicitly, even []')
         window &= ~((1<<pickup.minimum)-1)
-    trail=Trail(e,log,spec,assets)
+    terrain=None
+    if spec.get('terrain'):
+        from rom.terrain import load_terrain
+        terrain=load_terrain(game.path,e['map'])
+    trail=Trail(e,log,spec,assets,terrain)
     summary={}
     split={}
     n=ok=runs=0
     traces=[]
     paths=[]
+    prior_pose={}
     phases={}
     if entries is not None:
         for key,bits in entries.items():
@@ -365,8 +389,28 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
             group=phases.setdefault(label,{})
             group[phase]=group.get(phase,0)|bits
     for profile,updates in trail.paths():
+        updates=a.geo.path_updates(updates,spec)
+        if spec.get('party_lags_ms'):
+            from bisect import bisect_right
+            # Delayed route proxies are a sensitivity profile, not measured
+            # follower positions or a full party motion emulator.
+            track=trail.current_times
+            def follower(t,m):
+                j=bisect_right(track,t-m*.001)-1
+                return updates[max(0,j)][1]
+            if any(len(u)<7 for u in updates):
+                raise ValueError('party_lags_ms requires a protagonist node profile')
+            updates=[(*u,tuple(follower(t,m) for m in spec['party_lags_ms']))
+                     for u,t in zip(updates,track)]
         n+=1
         index=n-1
+        poses=[]
+        for stamp in spec.get('pose_trace',()):
+            j=np.searchsorted(trail.current_times,stamp+1e-7,side='right')-1
+            if j>=0:
+                _,point,yaw,_=updates[j][:4]
+                poses.append((stamp,point,yaw))
+                prior_pose.setdefault(stamp,[]).append(point)
         calibration=signature(profile,shared)
         if entries is None:
             incoming={pickup.start if pickup else None:window}
@@ -410,17 +454,7 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
                                            ms=[m.ms for m in live],Z_hex=hex(valid),
                                            at_start=phase,scan_draws=draws,partition=label,
                                            path_index=index))
-        if survived and spec.get('pose_trace'):
-            # Sample the exact per-profile state step AT those PTS values.
-            # Clock advancement comes from Trail, not a coordinate index.
-            times=trail.current_times
-            stamps=spec['pose_trace']
-            poses=[]
-            for t in stamps:
-                j=np.searchsorted(times,t+1e-7,side='right')-1
-                if j>=0:
-                    _,p,yaw,_=updates[j][:4]
-                    poses.append((t,p,yaw))
+        if survived and poses:
             paths.append(dict(path_index=index,profile=profile,poses=poses))
         ok+=survived
     out=dict(map=e['map'],cut=spec['cut'],samples=len(trail.observed),
@@ -457,6 +491,9 @@ def analyze(game, obs, log, spec, seed, entries=None, assets=None, shared=(), ca
         out['trace']=traces
     if paths:
         out['pose_paths']=paths
+    if prior_pose:
+        out['pose_prior']=[dict(t=t,xyz=[[min(x),max(x)] for x in zip(*samples)])
+                           for t,samples in sorted(prior_pose.items())]
     return out
 
 
@@ -470,7 +507,8 @@ def decide(game,seed,spec,entry,assets):
     from shrine_search import Shrine
     parents=reduce(or_,entry.values(),0)
     gap=spec['to_shrine']
-    model=Shrine(game,seed,spread(parents,*gap),spec.get('horizon',110),assets)
+    model=Shrine(game,seed,spread(parents,*gap),spec.get('horizon',110),assets,
+                 terrain=spec.get('shrine_terrain',False))
     from controls import evaluate_mode
     return evaluate_mode(model,parents,gap,spec)
 

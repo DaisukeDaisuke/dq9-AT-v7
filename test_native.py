@@ -62,3 +62,21 @@ class TestNative(unittest.TestCase):
                         break
             self.assertEqual(native.work,py.work)
             self.assertEqual(native.peak,py.peak)
+
+    def test_explicit_clock_node_and_party(self):
+        g=self.game
+        o=Opening(g,'F06',0x32741,20,178,max_updates=220,assets=self.assets)
+        cfg=dict(actor_ground=True)
+        a=Field(o,self.assets,g,'F06',cfg)
+        b=NativeField(o,self.assets,g,'F06',cfg)
+        x,y,z=o.geo.points[11]
+        route=[]
+        for i in range(186):
+            v=(x-225*i,y,z-324*i)
+            # Explicit effective-time and location records are not inferred
+            # from video time, and an optional follower moves separately.
+            route.append((33,v,17000,[],2,31 if i%3==0 else 34,
+                          o.geo.follow(v,11,0x1200),((v[0]+18000,y,v[2]+21000),)))
+        expected=a.solve(route,1)
+        self.assertTrue(expected)
+        self.assertEqual(expected,b.solve(route,1))
