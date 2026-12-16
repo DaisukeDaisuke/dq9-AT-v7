@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 import time
 
-from burst import analyze, decide, make_sweep, warm_shrine
+from burst import analyze, make_sweep
 from controls import reverse
 from constraints import members, spread
 from resources import Game
@@ -126,6 +126,26 @@ def fit(spec,segment,next_first):
     return params,observed_entry,[end,next_first]
 
 
+
+def at_summary(last,model,gap=None):
+    """Current AT on the *video endpoint*, not a robust action over parents."""
+    possible=sorted(set(last.get('backward',{}).get('at',[])))
+    result=dict(map=last['map'],at_s=model['end'],assurance='finite_conditional',
+                count=len(possible),candidates=possible,identified_at=None)
+    if not possible:
+        result['state']='model_inconsistent'
+        return result
+    result.update(possible_interval=[possible[0],possible[-1]],
+                  state='identified_in_model' if len(possible)==1 else 'ambiguous_in_model')
+    if len(possible)==1:
+        result['identified_at']=possible[0]
+    if gap is not None:
+        lo,hi=gap
+        if not 0<=lo<=hi:raise ValueError('invalid shrine entry gap')
+        result['shrine_entry_interval']=[possible[0]+lo,possible[-1]+hi]
+        result['identified_shrine_entry']=(possible[0]+lo if len(possible)==1 and lo==hi else None)
+    return result
+
 class Stream:
     def __init__(self,game,assets,config,seed,pool):
         self.game,self.assets,self.config,self.seed=game,assets,config,seed
@@ -140,8 +160,6 @@ class Stream:
         self.gap_failure=None
         self.pickup=make_sweep(game,config,seed)
         self.start=time.perf_counter()
-        self.prepared=(pool.submit(warm_shrine,game,seed,config,assets)
-                       if 'to_shrine' in config and config.get('warm_shrine') else None)
         self.max_age=config.get('blank_seconds',.3)
         self.max_gap=config.get('max_transition_seconds')
         self.n_min=config.get('confirm',3)
@@ -193,6 +211,13 @@ class Stream:
         if self.prior_t is not None and t<=self.prior_t:
             raise ValueError('PTS must increase')
         key=row['map'] and row['map']['key']
+        if (row.get('scene') or {}).get('kind')=='battle':
+            # Definite battle; do not stitch a same-name return as if this
+            # were an unbroken field history with the same monster slots.
+            self.pending=[]
+            self.close(t)
+            self.prior_t=t
+            return bool(self.gap_failure) or len(self.history)>=len(self.model)
         # Short fades/missing title samples are not evidence of fresh entry.
         # Emit a closed segment when a map transition is confirmed, or after
         # sufficient absence with a caller-specified first contact policy.
@@ -223,7 +248,7 @@ class Stream:
         self.close(None)
         if not self.future:return dict(status='missing configured fields')
         fields,entry=self.future.result()
-        report=dict(event='decision',fields=fields,seed=self.seed,source='stream_proposals')
+        report=dict(event='decision',purpose='identify_at',fields=fields,seed=self.seed,source='stream_proposals')
         if self.gap_failure:
             report['status']='unverified connection between modeled maps'
             report['gap']=self.gap_failure
@@ -233,9 +258,7 @@ class Stream:
             report['status']='no support in conditional model'
         else:
             reverse_fields(fields,self.history,self.pickup)
-            if 'to_shrine' in self.config:
-                prepared=self.prepared.result() if self.prepared else None
-                report['spawn']=decide(self.game,self.seed,self.config,entry,self.assets,prepared)
+            report['at_result']=at_summary(fields[-1],self.history[-1],self.config.get('to_shrine'))
         if not self.config.get('trace'):
             for r in fields:
                 r.pop('trace',None)
@@ -260,18 +283,12 @@ def main():
         if field.get('actor_ground') or field.get('terrain'):
             from rom.terrain import load_terrain
             load_terrain(g.path,key)
-    if 'to_shrine' in config:
-        g.graph('D04M02')
-        g.groups('D04M02')
-        if config.get('shrine_terrain'):
-            from rom.terrain import load_terrain
-            load_terrain(g.path,'D04M02')
     if any(f.get('moving') for f in config['fields']):
         from rolling import behaviours
         behaviours(g.path)
         from native_field import loader
         loader()
-    with ThreadPoolExecutor(max_workers=2 if config.get('warm_shrine') else 1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
         stream=Stream(g,a,config,args.seed,pool)
         for line in sys.stdin:
             try:

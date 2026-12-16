@@ -16,6 +16,7 @@ from rom.rom_assets import Assets
 from vision.maps import MapReader,arrow
 from vision.rom_match import RomMatcher
 from vision.clock import RenderClock
+from vision.scene import BattleHUD
 
 
 def affinity(hit, track, now):
@@ -104,15 +105,17 @@ class Tracker:
             # Repeated dominant pigment can be reported as provisional
             # even if partial foreground degrades the whole-model score.
             colored=(a['count']>=self.min_frames+1 and a['high']>=.61)
-            if not high and not regular and not (colored and h.get('pigment_core')):continue
+            dual=a['count']>=self.min_frames+1 and a['independent']>=3 and a['high']>=.63 and h.get('rom_dual')
+            if not high and not regular and not (colored and h.get('pigment_core')) and not dual:continue
             stable.append(dict(h,track=a['id'],seen=a['count'],options=a['species'],
                                confidence='strong' if h['score']>=self.strong else 'follow'))
         return stable
 
 
 def observation(game,assets,path,bank,start,seconds,hz,maps=None,min_frames=3,pace=False,
-                threshold=.65,raw=False,clock=False,wide=False,pigment=False):
+                threshold=.65,raw=False,clock=False,wide=False,pigment=False,corroborate=False):
     reader=MapReader(assets,game.path,maps)
+    battle=BattleHUD(reader.font)
     tracker=Tracker(min_frames,strong=threshold)
     # Read original bytes only; never download/fetch a trained model.
     with np.load(bank,allow_pickle=False) as data:
@@ -140,6 +143,7 @@ def observation(game,assets,path,bank,start,seconds,hz,maps=None,min_frames=3,pa
         d=arrow(bottom)
         m=reader.read(top,t,d and d['direction'])
         key=m and m['key']
+        scene=dict(kind='field') if key else (battle.read(bottom) or dict(kind='unobserved'))
         hits=[]
         scanned=False
         if key and key in game.ids:
@@ -152,11 +156,11 @@ def observation(game,assets,path,bank,start,seconds,hz,maps=None,min_frames=3,pa
             if screen and screen<=available:
                 color=painter.scan(bottom,screen,.80)[:22] if pigment else ()
                 hits=matcher.locate(bottom,screen,tracker.seeds(key,t,previous,bottom),wide,
-                                    .56 if wide else None,color)
+                                    .56 if wide else None,color,corroborate)
                 scanned=True
         stable=tracker.push(key,t,hits)
         previous=bottom
-        row=dict(t=round(t,6),map=m,arrow=d,scanned=scanned,hits=stable)
+        row=dict(t=round(t,6),map=m,arrow=d,scanned=scanned,hits=stable,scene=scene)
         if raw: row['proposals']=hits
         if clock:row['render']=evidence;evidence=[]
         yield row
@@ -174,16 +178,18 @@ def main():
     cli.add_argument('--clock',action='store_true')
     cli.add_argument('--wide',action='store_true')
     cli.add_argument('--pigment',action='store_true')
+    cli.add_argument('--corroborate',action='store_true')
     cli.add_argument('--threshold',type=float,default=.65)
     cli.add_argument('--min-frames',type=int,default=3)
     a=cli.parse_args()
+    if a.corroborate and not a.pigment:raise ValueError('corroboration needs --pigment')
     if a.min_frames<1:raise ValueError('positive track support length required')
     cv.setNumThreads(1)
     begin=time.perf_counter()
     g=Game(a.rom);assets=Assets(g.path)
     counts=Counter()
     for row in observation(g,assets,a.capture,a.bank,a.start,a.seconds,a.hz,a.maps,
-                           a.min_frames,a.pace,a.threshold,a.raw,a.clock,a.wide,a.pigment):
+                           a.min_frames,a.pace,a.threshold,a.raw,a.clock,a.wide,a.pigment,a.corroborate):
         print(json.dumps(row,separators=(',',':')),flush=True)
         counts['rows']+=1;counts['scanned']+=row['scanned']
         counts['accepted']+=len(row['hits'])

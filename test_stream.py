@@ -51,3 +51,17 @@ class TestStream(TestCase):
         self.assertEqual(b[2][1:],(33,2))
         self.assertTrue(all(x[0]<y[0] for x,y in zip(a,a[1:])))
         self.assertIsNone(RenderClock().sample(0.,np.zeros((192,256,3),np.uint8)))
+
+class TestIdentification(TestCase):
+    def test_conditional_endpoint_is_not_action_selection(self):
+        from engine_stream import at_summary
+        field=dict(map='F06',backward=dict(at=[73,73]))
+        r=at_summary(field,{'end':41.667},[1,3])
+        self.assertEqual(r['identified_at'],73)
+        self.assertIsNone(r['identified_shrine_entry'])
+        self.assertEqual(r['shrine_entry_interval'],[74,76])
+        self.assertEqual(r['assurance'],'finite_conditional')
+        self.assertNotIn('spawn',r)
+        self.assertEqual(at_summary(field,{'end':41.667},[1,1])['identified_shrine_entry'],74)
+        field['backward']['at']=[48,73]
+        self.assertIsNone(at_summary(field,{'end':41.667})['identified_at'])

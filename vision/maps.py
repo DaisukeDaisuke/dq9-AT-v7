@@ -6,6 +6,7 @@ import numpy as np
 
 from player.movement import bounds
 from vision.titles import AnchoredTitles, load_font
+from rom.terrain import scene_envelope
 
 
 def patch_sites(h,w,span):
@@ -127,7 +128,9 @@ class Reference:
 class MapReader:
     def __init__(self,assets,rom,allowed=None):
         self.assets=assets
-        self.titles=AnchoredTitles(load_font(rom),assets.names)
+        self.rom=rom
+        self.font=load_font(rom)
+        self.titles=AnchoredTitles(self.font,assets.names)
         self.refs={}
         self.allowed=None if allowed is None else frozenset(allowed)
         self.previous=None
@@ -183,6 +186,31 @@ class MapReader:
             return None
         peers=[row for row in candidates if row[0]>=score-.075]
         if len(peers)>1:
+            supported=[]
+            for row in peers:
+                _,candidate,a,b,ref,config=row
+                limits=scene_envelope(self.rom,candidate)
+                if not limits:
+                    supported.append(row)
+                    continue
+                jewels=[j for j in ref.jewels(s,(a,b)) if j['chroma']<=41]
+                if not jewels:
+                    supported.append(row)
+                    continue
+                x0,z0=config['origin']
+                positions=[(j['pixel'][0]+a-x0,j['pixel'][1]+b-z0) for j in jewels]
+                # Conservative window in ROM marker pixels, plus world
+                # margin. Never treat footprint *interior* as a match.
+                safe=4*4096
+                if any(all(bounds(n-2,config['scale'])[0]<=hi+safe and
+                           bounds(n+2,config['scale'])[1]>=lo-safe
+                           for n,(lo,hi) in zip(pt,limits)) for pt in positions):
+                    supported.append(row)
+            if supported:
+                peers=supported
+            else:
+                return dict(key=None,choices=[row[1] for row in peers],
+                            title=title and title['title'],xz=[])
             old=self.previous and self.previous['key']
             if old and not self.blank:
                 stays=[row for row in peers if row[1]==old]

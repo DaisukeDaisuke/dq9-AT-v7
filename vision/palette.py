@@ -104,6 +104,8 @@ class Matcher:
                           score-competitor>=.055 and min(w,h)>=6 and n>=35)
                     out.append(dict(species=int(sp[j]),score=round(score,4),core=bool(core),
                                     chroma=round(strength,4),coverage=round(float(coverage[j]),4),
+                                    margin=round(float(score-competitor),4),
+                                    collar=round(float(collar/max(1,ring)),4),
                                     xywh=(l,t,r-l,b-t),foot=[(l+r)//2,b],view=views[j],
                                     source='pigment'))
         dedup=[]

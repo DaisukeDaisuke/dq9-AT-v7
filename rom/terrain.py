@@ -106,3 +106,57 @@ def load_terrain(path,key):
         item=placements[item[5]] if item[5]>=0 else None
     blob=docs[base+'.col2']
     return Terrain(triangles(lz(blob) if blob[0]==16 else blob))
+
+
+@lru_cache(2)
+def fs_index(path):
+    return nitro(Path(path).read_bytes())
+
+
+@lru_cache(128)
+def scene_envelope(path,key):
+    """Static world X/Z bounds for distinguishing identical minimaps.
+
+    Use actual ROM collision members and their parent placements. Return
+    None when any collider or active transform cannot be accounted for.
+    This is not a walkability claim for the entire bounding rectangle.
+    """
+    f=fs_index(path)
+    res=f.get('data/map/'+key+'.amdj')
+    if not res:return None
+    with Path(path).open('rb') as fp:
+        fp.seek(res[0]);length=res[1]-res[0]
+        members=dict(narc(fp.read(length)))
+    scene=next((blob for name,blob in members.items() if name.endswith('.bmdj')),None)
+    parts=[k for k in members if k.endswith('.col2')]
+    if not scene or not parts:return None
+    try:
+        ops=list(script(lz(scene) if scene[0]==16 else scene))
+        refs={a[0]:a[1] for op,a in ops if op==108}
+        place={a[0]:a for op,a in ops if op==111}
+        s=[]
+        for resource in parts:
+            model=resource[:-5]+'.imd'
+            ids=[ref for ref,name in refs.items() if name==model]
+            if not ids:return None
+            poses=[a for a in place.values() if a[1] in ids]
+            if not poses:return None
+            chunk=members[resource]
+            points=[q for coords,_ in triangles(lz(chunk) if chunk[0]==16 else chunk)
+                    for q in coords]
+            if not points:return None
+            for item in poses:
+                x=z=0.
+                terminal=False
+                seen=set()
+                while not terminal:
+                    if item[0] in seen or item[7:13]!=[1.,1.,1.,0.,0.,0.]:
+                        return None
+                    seen.add(item[0])
+                    x+=item[2];z+=item[4]
+                    terminal=item[5]<0
+                    if not terminal:item=place[item[5]]
+                s.extend((q[0]+round(x*Q),q[2]+round(z*Q)) for q in points)
+        return tuple((min(a),max(a)) for a in zip(*s)) if s else None
+    except (AssertionError,ValueError,KeyError,IndexError,UnicodeError):
+        return None

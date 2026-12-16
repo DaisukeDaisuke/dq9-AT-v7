@@ -236,7 +236,7 @@ class RomMatcher:
         score = np.where((contour<.7)&(texture<.35),0,np.minimum(score,1.))
         return idx, score, (contour,texture,hue,penalty)
 
-    def locate(self, image, allowed=None, seeds=(), extra=False, weak=None, pigment=()):
+    def locate(self, image, allowed=None, seeds=(), extra=False, weak=None, pigment=(), corroborate=False):
         if image.shape != (192,256,3):
             raise ValueError('expected one DS screen, 256x192 BGR')
         if allowed is not None and not set(self.species).intersection(allowed):
@@ -253,7 +253,8 @@ class RomMatcher:
         thresh=self.threshold if weak is None else weak
         if not boxes:
             return []
-        idx, scores, _ = self.compare(image,boxes,allowed)
+        idx, scores, details = self.compare(image,boxes,allowed)
+        corroborated=set()
         for j,box in enumerate(boxes):
             if box not in base:scores[:,j]-=.025 if box not in novel else .015
             if box in candidates:
@@ -268,6 +269,19 @@ class RomMatcher:
                     # for most of the mask. A hard upper bound ensures the
                     # track still needs a separate repeat before use.
                     scores[ids,j]=np.maximum(scores[ids,j],.61+.35*(c['score']-.925))
+                # The RGB masked residual can collapse under genuine game
+                # lighting despite a good partial pigment *shape* and good
+                # full-ROM texture and edges. Do not replace that residual
+                # with a much brighter scene-wide RGB transform. Require
+                # corroboration in the corresponding registered box.
+                if (corroborate and c['score']>=.85 and c['coverage']>=.49 and
+                        c.get('margin',0.)>=.043 and c['chroma']>=.51 and c.get('collar',1.)<.23):
+                    edge,tex,_,size=(q[:,j] for q in details)
+                    agree=ids&(edge>=.70)&(tex>=.44)&(size<=.20)
+                    if agree.any():
+                        fused=.42*edge+.30*tex+.27*c['score']-.60*size
+                        scores[agree,j]=np.maximum(scores[agree,j],np.minimum(fused[agree],.765))
+                        if fused[agree].max()>=.6:corroborated.add(box)
         # Global re-levelling can distort the colour of the party. Use it only
         # to recover small, low-colour candidates. Still compare ALL rivals.
         if self.small_gray[idx].any():
@@ -303,6 +317,7 @@ class RomMatcher:
                 hits.append(dict(species=sid if score-other>.04 else None,score=round(score,4),
                                  xywh=[x,y,w,h],foot=[x+w//2,y+h],view=self.keys[i],
                                  options=variants,native_proposal=boxes[j] in base or boxes[j] in novel or boxes[j] in candidates,
+                                 rom_dual=boxes[j] in corroborated and candidates[boxes[j]]['species']==sid,
                                  pigment_core=bool(candidates.get(boxes[j],{}).get('core') and
                                                    candidates[boxes[j]]['species']==sid)))
         return hits
