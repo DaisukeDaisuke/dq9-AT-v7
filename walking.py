@@ -31,7 +31,7 @@ def steering(t, x, z, grid, lead):
     return list(zip(axis(x),axis(z)))
 
 
-def propose(motion,origin,aims,ticks,wait,dx,dz,angle,start_yaw=None):
+def propose(motion,origin,aims,ticks,wait,dx,dz,angle,start_yaw=None,instant_target=False):
     x,_,z=origin['raw']
     bearing=origin['facing'] if start_yaw is None else start_yaw
     if bearing is None:
@@ -47,7 +47,8 @@ def propose(motion,origin,aims,ticks,wait,dx,dz,angle,start_yaw=None):
         step=ticks if isinstance(ticks,int) else ticks[i%len(ticks)]
         if step not in (0,1,2,3):
             raise ValueError('unsupported movement tick')
-        state=motion.step(state,key,step)
+        state=(motion.step(state,key,step,instant_target=True) if instant_target
+               else motion.step(state,key,step))
         route.append(state)
     return route
 
@@ -71,7 +72,7 @@ def initialize(assets,key,params):
 
 
 def arrow_track(motion,origin,grid,aims,signals,ticks,wait,dx,dz,angle,start_yaw,
-                max_gap=.18,xscale=1.,offset=0.,weight=.5):
+                max_gap=.18,xscale=1.,offset=0.,weight=.5,instant_target=False):
     """Causal control samples + marker-aim fallback across missing arrow.
 
     An arrow indicates desired touch bearing, not the current turn direction.
@@ -102,6 +103,7 @@ def arrow_track(motion,origin,grid,aims,signals,ticks,wait,dx,dz,angle,start_yaw
             key=motion.touch(round(80*sin(rad)),round(80*cos(rad)))
         step=ticks if isinstance(ticks,int) else ticks[i%len(ticks)]
         if step not in (0,1,2,3):raise ValueError('unsupported movement tick')
-        state=motion.step(state,key,step)
+        state=(motion.step(state,key,step,instant_target=True) if instant_target
+               else motion.step(state,key,step))
         out.append(state)
     return out

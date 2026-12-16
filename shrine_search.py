@@ -16,11 +16,17 @@ def scripts():
 
 
 class Shrine:
-    def __init__(self, game, seed, entries, horizon=110, assets=None, terrain=False):
+    def __init__(self, game, seed, entries, horizon=110, assets=None, terrain=False, drive=None):
         assets = assets or Assets(game.path)
         start, = (e for e in assets.entries['D04M02'] if e['source']=='D04M01')
         x, self.y, z = start['raw']
         self.initial = (x, z, start['facing'], 0)
+        self.drive=drive
+        self.prepared={}
+        if drive:
+            if not 0<=drive.get('input_lag',0)<=8 or not 0<=drive.get('speed',0)<=0x320:
+                raise ValueError('bad D-pad handoff')
+            self.initial=(x,z,drive.get('yaw',start['facing']),drive.get('speed',0))
         self.terrain=None
         if terrain:
             from rom.terrain import load_terrain
@@ -54,22 +60,58 @@ class Shrine:
         f, options = self.geo.options((x, self.y if y is None else y, z), yaw)
         return int(f), tuple(point is not None for j, point in options)
 
-    @lru_cache(256)
-    def motion_trace(self, script, ticks, input_delay):
+    @lru_cache(50000)
+    def dpad_move(self,state,key,previous,ticks):
+        target=previous if key is None else key
+        s=self.motion.step(State(*state),target,ticks,run=key is not None,instant_target=True)
+        return (s.x,s.z,s.yaw,s.speed),target
+
+    def motion_rows(self,script,ticks,input_delay):
         state=self.initial
-        keys=[None]*min(input_delay,self.horizon)
+        target=state[2]
+        keys=[]
+        if self.drive:
+            initial=self.drive.get('initial_key')
+            initial={None:None,'up':self.up,'down':self.down}[initial]
+            if initial is not None:target=initial
+            keys.extend([initial]*self.drive.get('input_lag',0))
+        keys.extend([None]*min(input_delay,max(0,self.horizon-len(keys))))
         for j in range(0,len(script),3):
             for length,key in zip(script[j:j+3],(None,self.up,self.down)):
-                keys.extend([key]*min(length,self.horizon-len(keys)))
-        gates=[]
+                keys.extend([key]*min(length,max(0,self.horizon-len(keys))))
         y=self.y
         for i in range(self.horizon):
-            state=self.move(state,keys[i] if i<len(keys) else None,ticks[i%len(ticks)])
+            ticks_i=ticks[i%len(ticks)]
+            key=keys[i] if i<len(keys) else None
+            if self.drive:
+                state,target=self.dpad_move(state,key,target,ticks_i)
+            else:
+                state=self.move(state,key,ticks_i)
             if self.terrain:
                 y=self.floor(state,y)
                 if y is None:break
-            gates.append(self.choices(state,y if self.terrain else None))
-        return tuple(gates)
+            yield state,y
+
+    def generation_rows(self,script,ticks,input_delay):
+        path=self.motion_rows(script,ticks,input_delay)
+        if not self.drive or not self.drive.get('generation_before_move'):
+            yield from path
+            return
+        # The field clock can advance before this frame's visible movement.
+        # Initial p is the already-settled handoff, not a forced snap to a
+        # later animation. Stop on a wall instead of guessing sliding.
+        y=self.drive.get('height')
+        if y is None:y=self.floor(self.initial,self.y) if self.terrain else self.y
+        if y is None:return
+        yield self.initial,y
+        for i,state in enumerate(path,2):
+            if i>self.horizon:break
+            yield state
+
+    @lru_cache(256)
+    def motion_trace(self,script,ticks,input_delay):
+        return tuple(self.choices(state,y if self.terrain else None)
+                     for state,y in self.generation_rows(script,ticks,input_delay))
 
     @lru_cache(50000)
     def floor(self,state,height):
@@ -151,7 +193,9 @@ class Shrine:
         if len(script)%3 or any(type(x) is not int or x<0 for x in script):
             raise ValueError("need a sequence of wait/up/down triples")
         if not trace:
-            gates=self.motion_trace(tuple(script),tuple(ticks),input_delay)
+            key=tuple(script),tuple(ticks),input_delay
+            gates=self.prepared.get(key)
+            if gates is None:gates=self.motion_trace(*key)
             events=self.resolve(self.program(gates,self.times(tuple(ms),clock)))
             hit=worst=0
             for t,bits in events:
@@ -160,19 +204,9 @@ class Shrine:
                 if timing is not None:
                     timing[t]=timing.get(t,0)|bits
             return hit,worst,[]
-        keys=[None]*input_delay
-        for j in range(0,len(script),3):
-            wait,up,down=script[j:j+3]
-            keys.extend([None]*wait+[self.up]*up+[self.down]*down)
-        state, active, hits = self.initial, {0: self.entries}, 0
-        events, worst = [], 0
-        y=self.y
-        for i in range(self.horizon):
-            key=keys[i] if i<len(keys) else None
-            state=self.move(state,key,ticks[i%len(ticks)])
-            if self.terrain:
-                y=self.floor(state,y)
-                if y is None:break
+        active,hits={0:self.entries},0
+        events,worst=[],0
+        for i,(state,y) in enumerate(self.generation_rows(tuple(script),tuple(ticks),input_delay)):
             clock += ms[i % len(ms)]
             if clock < 1000:
                 continue

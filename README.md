@@ -178,8 +178,8 @@ alternate は同じ映像・同じ末尾・同じ起点の別シナリオの結�
 ## 分離した映像認識とClang DAG
 
 ```sh
-CXX=clang++ cmake -S native -B ../build-v7 -DCMAKE_BUILD_TYPE=Release
-cmake --build ../build-v7
+mkdir -p ../build-v7
+clang++ -std=c++20 -O3 -fPIC -shared native/field.cpp -o ../build-v7/libdq9v7.so
 export DQ9_FIELD_LIB="$PWD/../build-v7/libdq9v7.so"
 
 python -m vision.stream "$ROM" ../clip.mkv ../bank.npz --seconds 45 --hz 15 --pace \
@@ -191,3 +191,9 @@ python -m vision.stream "$ROM" ../clip.mkv ../bank.npz --seconds 45 --hz 15 --pa
 `engine_stream.py` では対象の各 field に `map` と `entry_offsets`（初見PTSに対する入口仮説の秒補正の配列）を指定。既存のfield設定のうち入口・終了PTSは観測の区間から作る。地図間の読み数の `gap` は別途与える。 `max_transition_seconds` は指定した場合の未観測区間の上限、`close_on_missing` は明示したときだけ欠測を終端候補とする。離れた別マップから誤って親を継がない。C++はMKVや映像用の画面配置を入力にしない。別の入力方式は未実装。
 
 `terrain` と `actor_ground` は検証したマップの静的地表だけ。 `hero_node` は `l1`（対象フラグ成立側）／`adjacent`（通常の隣接更新側）の感度試験。 `party_lags_ms` は過去の主人公位置を同行者へ代入する**近似**。4人パーティの位置は計測できる場合に各更新で渡す方が正確で、ない場合は単独の結果を4人プレイの結論にしない。 `floor_stream.py` は同じJSONLを使う別の緩和下限。明示的な `fresh_first`、`fresh_links`、`confirmed_loads` を与えて、確認していない新規進入や容器数を増やさない。
+
+選択した条件をまとめて再計算する場合、`controls.py` は `engine_stream.py` が出したJSONLの decision 行にも対応する。`--alternate` で同じ終点の候補集合を和集合にできる。証拠の採用状況や境界条件が本文で異なることを確認する。
+
+Dパッドの既知の手渡し状態を別途検査するための任意設定: `--initial-clock`（最初の生成試行より前のms）と `--shrine-drive`（受付遅れ、速度、方位、初期キー、移動前生成のJSON）。例えば `{"speed":0,"input_lag":0,"generation_before_move":true}` は、静止していると確認できた場合の設定であり映像からの推定ではない。実録をこの前提に固定しない。`walk.instant_target` は屋外の目標方向への変位を仮定する感度試験。
+
+モデル直下の `"warm_shrine":true` は、分析と並行して操作の幾何だけを事前計算する。候補AT・映像データを事前に使わない。RAMを使うため既定はオフ。オン／オフで採用候補と操作判定が同じことを確認してから時間を比較する。

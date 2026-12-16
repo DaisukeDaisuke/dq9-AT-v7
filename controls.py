@@ -179,6 +179,18 @@ def reverse(bits,lo,hi):
     return spread(bits,0,hi-lo)>>hi
 
 
+def read_inference(path):
+    body=path.read_text(encoding='utf8')
+    try:
+        result=json.loads(body)
+    except json.JSONDecodeError:
+        records=map(json.loads,(line for line in body.splitlines() if line.strip()))
+        result=next((r for r in records if r.get('event')=='decision'),None)
+    if not isinstance(result,dict):
+        raise ValueError('no completed inference in input')
+    return result
+
+
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('rom',type=Path)
@@ -191,13 +203,15 @@ def main():
     cli.add_argument('--horizon',type=int,default=110)
     cli.add_argument('--short',action='store_true')
     cli.add_argument('--terrain',action='store_true')
+    cli.add_argument('--shrine-drive',type=json.loads)
+    cli.add_argument('--initial-clock',type=int,default=0)
     cli.add_argument('--alternate',type=Path,action='append',default=[])
     args=cli.parse_args()
     start=time.perf_counter()
     tail=set()
     marker=None
     for file in [args.inference]+args.alternate:
-        o=json.loads(file.read_text(encoding='utf8'))
+        o=read_inference(file)
         if 'status' in o or o.get('seed',args.seed)!=args.seed:
             raise ValueError('inconsistent observation history or seed')
         if 'fields' in o:
@@ -214,9 +228,17 @@ def main():
     if not tail:
         raise ValueError('empty parent set')
     parents=reduce(or_,(1<<n for n in tail),0)
-    model=Shrine(Game(args.rom),args.seed,spread(parents,*args.gap),args.horizon,terrain=args.terrain)
+    model=Shrine(Game(args.rom),args.seed,spread(parents,*args.gap),args.horizon,
+                 terrain=args.terrain,drive=args.shrine_drive)
+    if not 0<=args.initial_clock<1000:
+        raise ValueError('specified input must begin before the first trial')
     profiles=(args.profiles if args.profiles is not None else
-              gate_profiles(model.horizon,args.all_33_34,birth=model.delay))
+              gate_profiles(model.horizon,args.all_33_34,begin=1000-args.initial_clock,
+                            birth=model.delay-args.initial_clock))
+    if args.initial_clock:
+        if any('clock' in p for p in profiles):
+            raise ValueError('use initial-clock or individual profile clocks')
+        profiles=[dict(p,clock=args.initial_clock) for p in profiles]
     report=select(model,parents,args.gap,profiles,scripts() if args.short else pulses())
     if args.all_33_34 is not None:
         report['all_33_34']=args.all_33_34

@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 import time
 
-from burst import analyze, decide, make_sweep
+from burst import analyze, decide, make_sweep, warm_shrine
 from controls import reverse
 from constraints import members, spread
 from resources import Game
@@ -140,6 +140,8 @@ class Stream:
         self.gap_failure=None
         self.pickup=make_sweep(game,config,seed)
         self.start=time.perf_counter()
+        self.prepared=(pool.submit(warm_shrine,game,seed,config,assets)
+                       if 'to_shrine' in config and config.get('warm_shrine') else None)
         self.max_age=config.get('blank_seconds',.3)
         self.max_gap=config.get('max_transition_seconds')
         self.n_min=config.get('confirm',3)
@@ -232,7 +234,8 @@ class Stream:
         else:
             reverse_fields(fields,self.history,self.pickup)
             if 'to_shrine' in self.config:
-                report['spawn']=decide(self.game,self.seed,self.config,entry,self.assets)
+                prepared=self.prepared.result() if self.prepared else None
+                report['spawn']=decide(self.game,self.seed,self.config,entry,self.assets,prepared)
         if not self.config.get('trace'):
             for r in fields:
                 r.pop('trace',None)
@@ -257,12 +260,18 @@ def main():
         if field.get('actor_ground') or field.get('terrain'):
             from rom.terrain import load_terrain
             load_terrain(g.path,key)
+    if 'to_shrine' in config:
+        g.graph('D04M02')
+        g.groups('D04M02')
+        if config.get('shrine_terrain'):
+            from rom.terrain import load_terrain
+            load_terrain(g.path,'D04M02')
     if any(f.get('moving') for f in config['fields']):
         from rolling import behaviours
         behaviours(g.path)
         from native_field import loader
         loader()
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=2 if config.get('warm_shrine') else 1) as pool:
         stream=Stream(g,a,config,args.seed,pool)
         for line in sys.stdin:
             try:

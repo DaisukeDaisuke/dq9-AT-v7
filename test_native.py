@@ -80,3 +80,14 @@ class TestNative(unittest.TestCase):
         expected=a.solve(route,1)
         self.assertTrue(expected)
         self.assertEqual(expected,b.solve(route,1))
+
+    def test_dpad_generation_phase(self):
+        from shrine_search import Shrine
+        drive=dict(speed=80,input_lag=1,initial_key='up',yaw=12868,
+                   generation_before_move=True,height=1065)
+        m=Shrine(self.game,1,interval(10,90),105,self.assets,True,drive)
+        for keys in ((0,0,0),(0,12,1),(4,9,0,3,16,2),(0,36,16)):
+            for ms in ((33,),(33,33,34)):
+                a,at,_=m.evaluate(keys,ms,clock=400)
+                b,bt,_=m.evaluate(keys,ms,clock=400,trace=True)
+                self.assertEqual((a,at),(b,bt))

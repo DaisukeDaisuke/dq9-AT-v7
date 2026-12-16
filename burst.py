@@ -179,6 +179,18 @@ class Trail:
         self.observed = [s for s in episode['samples'] if start<=s['t']<=end]
         if not self.observed:
             raise ValueError('no positive observations through cutoff')
+        self.relative={}
+        for sample in self.observed:
+            offsets=[]
+            for k,species in enumerate(sample['boxes']):
+                calibration=spec['camera']
+                if spec.get('score_slack') and 'confidence' in sample:
+                    residual=spec['score_slack']*max(0.,.90-sample['confidence'][k])
+                    calibration=dict(calibration,error=calibration['error']+residual)
+                region=world(sample['xywh'][k],[[[0,0],[0,0]]],calibration)
+                offsets.append((species,region))
+            self.relative[id(sample)]=offsets
+
 
     def paths(self):
         s = self.spec
@@ -237,10 +249,11 @@ class Trail:
                         path=arrow_track(self.motion,self.origin,times,aims,self.signals,tick or s.get('ticks',2),
                                          self.walk['wait'],dx,dz,angle,self.walk.get('yaw'),
                                          self.walk.get('max_gap',.18),self.walk.get('xscale',1.),
-                                         self.walk.get('arrow_offset',0.),self.walk.get('arrow_weight',.5))
+                                         self.walk.get('arrow_offset',0.),self.walk.get('arrow_weight',.5),
+                                         self.walk.get('instant_target',False))
                     else:
                         path=propose(self.motion,self.origin,aims,tick or s.get('ticks',2),self.walk['wait'],
-                                     dx,dz,angle,self.walk.get('yaw'))
+                                     dx,dz,angle,self.walk.get('yaw'),self.walk.get('instant_target',False))
                     error=mismatch(path,times,self.markers,self.origin,start)
                     if error>self.walk.get('slack',0):
                         self.rejected+=len(s['tod'])
@@ -262,18 +275,15 @@ class Trail:
                         altitude=y
                         p=(p[0],y,p[2])
                     views=[]
-                    for sample in ix[i]:
-                        boxes=[]
-                        for k,species in enumerate(sample['boxes']):
-                            rectangle=sample['xywh'][k]
-                            calibration=s['camera']
-                            if s.get('score_slack') and 'confidence' in sample:
-                                score=sample['confidence'][k]
-                                residual=s['score_slack']*max(0.,.90-score)
-                                calibration=dict(calibration,error=calibration['error']+residual)
-                            region=world(rectangle,[[[p[0],p[0]],[p[2],p[2]]]],calibration)
-                            boxes.append((species,region))
-                        views.append(boxes)
+                    if ix[i]:
+                        px,pz=p[0]/4096,p[2]/4096
+                        for sample in ix[i]:
+                            boxes=[]
+                            for species,region in self.relative[id(sample)]:
+                                positions=None if region is None else [
+                                    [(x0+px,x1+px),(z0+pz,z1+pz)] for (x0,x1),(z0,z1) in region]
+                                boxes.append((species,positions))
+                            views.append(boxes)
                     updates.append((step,p,heading,views,tick[i]) if tick else (step,p,heading,views))
                 if not updates:
                     self.rejected+=len(s['tod'])
@@ -503,14 +513,36 @@ def make_sweep(game,spec,seed):
         return Sweep(game.path,seed,spec['pickup'],spec['fields'][0]['entry'][1])
 
 
-def decide(game,seed,spec,entry,assets):
+def decide(game,seed,spec,entry,assets,prepared=None):
     from shrine_search import Shrine
     parents=reduce(or_,entry.values(),0)
     gap=spec['to_shrine']
     model=Shrine(game,seed,spread(parents,*gap),spec.get('horizon',110),assets,
-                 terrain=spec.get('shrine_terrain',False))
+                 terrain=spec.get('shrine_terrain',False),drive=spec.get('shrine_drive'))
+    if prepared is not None:model.prepared=prepared
     from controls import evaluate_mode
     return evaluate_mode(model,parents,gap,spec)
+
+
+def warm_shrine(game,seed,spec,assets):
+    # The ROM and action scripts determine these geometric gates. No AT
+    # candidate or enemy observation enters this cache.
+    from shrine_search import Shrine,scripts
+    from controls import pulses
+    m=Shrine(game,seed,1,spec.get('horizon',110),assets,
+             terrain=spec.get('shrine_terrain',False),drive=spec.get('shrine_drive'))
+    if 'all_33_34' in spec:
+        keys=[((2,),d) for d in set(spec['all_33_34'])]
+    else:
+        keys=set()
+        for p in spec['profiles']:
+            ticks=p.get('ticks',2)
+            keys.add(((ticks,) if isinstance(ticks,int) else tuple(ticks),p.get('input_delay',0)))
+        keys=list(keys)
+    trial=tuple(pulses() if spec.get('policy') else scripts())
+    if len(trial)*len(keys)*m.horizon>4_000_000:
+        return {}
+    return {(s,t,d):m.motion_trace(s,t,d) for s in trial for t,d in keys}
 
 
 def connect(game, obs, log, spec, seed):

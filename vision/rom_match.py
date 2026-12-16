@@ -97,7 +97,8 @@ def expanded(image):
     # grass in a pure opponent channel. This is a proposal, not a label.
     lum=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
     vegetation=cv2.subtract(g,r)
-    dark=np.where(lum<104,vegetation,0).astype(np.uint8)
+    dark_green=(r<38)&(g>=41)&(cv2.subtract(g,b)>=18)&(lum<143)
+    dark=np.where(dark_green,vegetation,0).astype(np.uint8)
     planes=(cv2.subtract(b,g),cv2.subtract(r,g),vegetation,dark)
     for plane in planes:
         for limit in (21,45,70):
